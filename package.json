@@ -1,0 +1,12 @@
+{
+  "name": "common-origin-hyperobject",
+  "version": "1.0.0",
+  "description": "Batch render harness for the Hyperobject generative art sketch",
+  "scripts": {
+    "batch": "node scripts/batch-render.js"
+  },
+  "dependencies": {
+    "puppeteer": "^22.0.0",
+    "sharp": "^0.33.0"
+  }
+}

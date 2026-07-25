@@ -1,0 +1,1437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hyperobject — Common Origin</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; display: flex; justify-content: center; align-items: center; min-height: 100vh; overflow: hidden; }
+    canvas { display: block; max-width: 100vmin; max-height: 100vmin; }
+    .dg.ac { z-index: 100 !important; }
+    .dg li.cr.function .property-name { color: #e8c97a !important; }
+    .dg li.cr[title] .property-name { cursor: help; }
+  </style>
+</head>
+<body>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dat-gui/0.7.9/dat.gui.min.js"></script>
+<script>
+// ============================================================
+//  HYPEROBJECT — Common Origin
+//  Two competing curvilinear flow fields in call-and-response.
+//
+//  Interactive (default): open index.html directly
+//    GUI panel top-right, S = save PNG, R = regenerate
+//
+//  Seeded: index.html?seed=N
+//    Fixes the initial seed for reproducible output
+//
+//  Headless: index.html?seed=N&headless=1
+//    Skips GUI, renders at max speed, then sets
+//    window.__RENDER_DONE__ = true and exposes the full-res
+//    offscreen canvas as window.__PG_CANVAS__ for external tools.
+//
+//  Style config: loaded from ./style-config.json at startup.
+//    Inject window.__STYLE_CONFIG__ (before page load) to override.
+// ============================================================
+
+// ── Runtime mode detection ───────────────────────────────────
+const _urlParams = new URLSearchParams(location.search);
+const HEADLESS   = !!(_urlParams.get('headless') || window.__HEADLESS__);
+
+// Seed: ?seed= URL param, or a one-time random value chosen at load.
+// Math.random() is used here only to pick the seed itself; every call
+// inside the render path goes through p5's seeded random().
+const _urlSeed = _urlParams.get('seed');
+let activeSeed = _urlSeed !== null ? parseInt(_urlSeed, 10) : Math.floor(Math.random() * 99999);
+
+const CANVAS_SIZE  = 3000;
+const DISPLAY_SIZE = Math.min(window.innerWidth, window.innerHeight) * 0.95;
+
+// ── All tweakable parameters (defaults; overridden by style-config.json) ─
+const P = {
+  // ── Field A — the "call" ──
+  aParticles:    4000,   // Number of particle traces
+  aSteps:        600,    // Steps per particle (line length)
+  aStepSize:     2.8,    // Distance per step
+  aNoiseScale:   0.0012, // Spatial frequency of noise field
+  aNoiseOffset:  0.0,    // Noise seed (shift for different shapes)
+  aAngleBias:    0.35,   // Base direction (radians; 0=right, PI/2=down)
+  aTurbulence:   2.8,    // Noise multiplier — higher = more curl
+  aAlpha:        12,     // Stroke opacity (0–255); low = ghostly build-up
+  aWeight:       0.6,    // Stroke thickness
+  aHue:          0,      // Base hue (0–360; only visible when saturation > 0)
+  aSaturation:   0,      // 0 = white/grey, 100 = full colour
+
+  // ── Field B — the "response" ──
+  bParticles:    3500,
+  bSteps:        500,
+  bStepSize:     2.5,
+  bNoiseScale:   0.0014,
+  bNoiseOffset:  47.3,
+  bAngleBias:   -0.55,   // Opposing lean creates tension with A
+  bTurbulence:   3.4,
+  bAlpha:        9,
+  bWeight:       0.55,
+  bHue:          200,
+  bSaturation:   0,
+
+  // ── Composition ──
+  focalX:        0.45,   // Density centre X (0=left, 1=right)
+  focalY:        0.52,   // Density centre Y (0=top, 1=bottom)
+  focalSpread:   0.72,   // Falloff radius; lower = tighter cluster
+
+  // ── Vortex attractor ──
+  // Bends both fields around a point. 0 = disabled.
+  // Positive = clockwise, negative = counter-clockwise.
+  vortexX:        0.5,
+  vortexY:        0.5,
+  vortexStrength: 0.0,
+  vortexFalloff:  0.3,   // Reach of the vortex; lower = tighter spiral
+
+  // ── Depth & fBm ──
+  fbmOctaves:    6,      // Noise octaves (p5 noiseDetail lod; 1=flat Perlin, 6-8=rich fBm)
+  fbmFalloff:    0.45,   // Octave amplitude falloff (0.3=rough/angular, 0.7=smooth/soft)
+  depthLayers:   3,      // 1=flat (legacy), 2-5=strata (each layer Z-slices the noise volume)
+  depthZSpread:  0.35,   // How far apart depth layers sit on the Z noise axis
+
+  // ── Domain warp ──
+  warpStrength:  0.5,    // Pre-warp input coords before noise lookup; 0=off
+  warpLevels:    1,      // 1=single warp, 2=warp-of-warp (deeper folded cave-like forms)
+
+  // ── Stroke vocabulary ──
+  dustRatio:     0.25,   // Fraction of particles drawn as long, faint atmospheric wisps
+  accentRatio:   0.04,   // Fraction drawn as short, bold foreground marks
+
+  // ── Mark-making ──
+  markMode:      'filament', // filament, ribbon, scratch
+  markScale:     1.0,        // Overall mark expansion for non-filament modes
+  markJitter:    0.0,        // Positional roughness for dry / particulate marks
+  markDropout:   0.0,        // Segment dropout for broken marks
+
+  // ── Material / lighting depth ──
+  materialMode:  'matte',    // matte, mineral, wet, charcoal
+  shadingStrength: 0.0,      // Local noise-slope shading; higher = more relief
+  depthContrast: 0.0,        // Separates near/far strata through alpha and weight
+  edgeGlint:     0.0,        // Bright highlight pass on ridges / sharp slopes
+  shadowWash:    0.0,        // Dark under-stroke wash for engraved / raised surfaces
+
+  // ── Curl noise ──
+  curlBlend:     0.0,    // 0=standard noise angle, 1=pure curl (iso-contours), 0.5=hybrid
+  curlEps:       2.0,    // Finite-difference step (× noiseScale); larger = broader swirls
+
+  // ── Atmospheric layers ──
+  layerPasses:   1,      // 1=main only, 2=+bg haze pre-pass, 3=+fg detail post-pass
+
+  // ── Experimental: ridge / vein detection ──
+  ridgeDetail:   0.0,    // 0=off, 1=strong vein/fault emphasis from noise-gradient ridges
+  ridgeThreshold:0.38,   // Higher values isolate only the sharpest ridges
+  ridgeScale:    4.0,    // Gradient probe distance (larger = broader membrane/fault reads)
+  ridgeAlphaBoost: 1.8,  // Extra opacity for particles born on ridges
+  ridgeWeightBoost:1.4,  // Extra weight for particles born on ridges
+
+  // ── Experimental: branching strokes / growth ──
+  growth:        0.0,    // 0=single paths, 1=organic side-branch networks
+  branchChance:  0.015,  // Branch probability per candidate point
+  branchLength:  0.22,   // Child trace length as fraction of parent trace length
+  branchAngle:   0.65,   // Initial child divergence angle in radians
+  branchMax:     2,      // Max child branches per parent trace
+
+  // ── Experimental: particle memory / avoidance ──
+  spacingDiscipline: 0.0, // 0=free overdraw, 1=strongly avoid already-dense cells
+  avoidGridSize: 48,      // Coarse density cell size in pixels
+  maxCellDensity: 8,      // Density threshold where avoidance/stop behaviour starts
+  stopOnCrowd: false,     // Stop traces when they enter crowded regions
+
+  // ── Experimental: field organs / local attractors ──
+  organCount:    0,      // Number of invisible local field regions
+  organStrength: 0.0,    // How strongly organs bend passing particles
+  organRadius:   0.22,   // Organ influence radius as fraction of canvas size
+  organSpin:     1.0,    // Tangential spin bias (-1=reverse, 0=radial, 1=swirl)
+  organSeed:     11,     // Layout salt; change to reposition organs without changing artwork seed
+
+  // ── Experimental: compositional masks ──
+  maskMode:      'none', // none, void, fissure, band, cell, archipelago
+  maskStrength:  0.0,    // 0=disabled, 1=hard compositional constraint
+  maskSoftness:  0.18,   // Wider values create softer rejection near mask edges
+  maskScale:     1.0,    // Pattern scale for procedural masks
+  maskRotation:  0.0,    // Mask rotation in radians
+  maskInvert:    false,  // Invert allowed/rejected regions
+
+  // ── Render ──
+  detailMult:    1.5,    // Multiplies particle count × step length together; 1=base, 2=rich, 3=archival
+  batchPerFrame: 40,     // Particles drawn per frame (speed vs. smoothness)
+
+  // ── Mutation / variation ──
+  mutationAmount: 0.35,   // 0=subtle nudge, 1=stronger family variation
+  mutationTarget: 'all',  // all, structure, surface, composition, color
+  lockSeed: true,         // Preserve seed while mutating style for direct comparison
+
+  // ── Preset selector ──
+  preset: 'Geological',  // Active named preset (see PRESETS below)
+
+  // ── Actions (interactive only) ──
+  start:    function() { startRender(false); },
+  generate: function() { startRender(true); },
+  mutate:   function() { mutateCurrent(); },
+  save:     function() { saveImage(); }
+};
+
+// ── Style presets ─────────────────────────────────────────────────────────────
+// Each preset is a complete set of visual parameters applied as a unit.
+// Select from the GUI dropdown; individual sliders can then be tweaked freely.
+const PRESETS = {
+  // Cool blue-grey mineral strata — angular fBm, depth planes, bg haze
+  'Geological': {
+    aHue: 210, aSaturation: 18, aAlpha: 10, aWeight: 0.60,
+    aAngleBias: 0.35,  aTurbulence: 2.8, aNoiseScale: 0.0012, aStepSize: 2.6,
+    bHue: 230, bSaturation: 12, bAlpha:  8, bWeight: 0.55,
+    bAngleBias: -0.55, bTurbulence: 3.4, bNoiseScale: 0.0014, bStepSize: 2.3,
+    fbmOctaves: 5, fbmFalloff: 0.38,
+    depthLayers: 3, depthZSpread: 0.40, focalSpread: 0.72,
+    warpStrength: 0.35, warpLevels: 1, dustRatio: 0.28, accentRatio: 0.04,
+    markMode: 'filament', markScale: 1.0, markJitter: 0.05, markDropout: 0.05,
+    materialMode: 'mineral', shadingStrength: 0.55, depthContrast: 0.50, edgeGlint: 0.28, shadowWash: 0.25,
+    ridgeDetail: 0.55, ridgeThreshold: 0.34, ridgeScale: 5.0, ridgeAlphaBoost: 1.7, ridgeWeightBoost: 1.5,
+    growth: 0.10, branchChance: 0.010, branchLength: 0.18, branchAngle: 0.50, branchMax: 1,
+    spacingDiscipline: 0.35, avoidGridSize: 54, maxCellDensity: 8, stopOnCrowd: false,
+    organCount: 3, organStrength: 0.55, organRadius: 0.24, organSpin: 0.65, organSeed: 11,
+    maskMode: 'fissure', maskStrength: 0.28, maskSoftness: 0.20, maskScale: 1.0, maskRotation: -0.18, maskInvert: false,
+    curlBlend: 0.0, curlEps: 2.0, layerPasses: 2, detailMult: 1.5
+  },
+  // Warm amber-ochre biology — curl flow, warp level 2, all 3 atmosphere passes
+  'Organic': {
+    aHue:  32, aSaturation: 40, aAlpha:  9, aWeight: 0.60,
+    aAngleBias:  0.20, aTurbulence: 2.2, aNoiseScale: 0.0010, aStepSize: 2.3,
+    bHue:  48, bSaturation: 30, bAlpha:  7, bWeight: 0.55,
+    bAngleBias: -0.40, bTurbulence: 2.8, bNoiseScale: 0.0013, bStepSize: 2.0,
+    fbmOctaves: 6, fbmFalloff: 0.55,
+    depthLayers: 3, depthZSpread: 0.30, focalSpread: 0.65,
+    warpStrength: 1.30, warpLevels: 2, dustRatio: 0.30, accentRatio: 0.05,
+    markMode: 'ribbon', markScale: 1.35, markJitter: 0.05, markDropout: 0.0,
+    materialMode: 'wet', shadingStrength: 0.35, depthContrast: 0.35, edgeGlint: 0.18, shadowWash: 0.12,
+    ridgeDetail: 0.35, ridgeThreshold: 0.30, ridgeScale: 3.0, ridgeAlphaBoost: 1.6, ridgeWeightBoost: 1.25,
+    growth: 0.35, branchChance: 0.014, branchLength: 0.24, branchAngle: 0.70, branchMax: 2,
+    spacingDiscipline: 0.18, avoidGridSize: 46, maxCellDensity: 10, stopOnCrowd: false,
+    organCount: 5, organStrength: 0.75, organRadius: 0.20, organSpin: 0.85, organSeed: 23,
+    maskMode: 'cell', maskStrength: 0.18, maskSoftness: 0.22, maskScale: 1.1, maskRotation: 0.10, maskInvert: false,
+    curlBlend: 1.0, curlEps: 3.0, layerPasses: 3, detailMult: 2.0
+  },
+  // Deep space violet-blue — maximum depth, heavy dust, all layer passes
+  'Cosmic': {
+    aHue: 255, aSaturation: 32, aAlpha:  6, aWeight: 0.50,
+    aAngleBias:  0.50, aTurbulence: 3.4, aNoiseScale: 0.0009, aStepSize: 3.0,
+    bHue: 285, bSaturation: 25, bAlpha:  4, bWeight: 0.45,
+    bAngleBias: -0.70, bTurbulence: 4.2, bNoiseScale: 0.0011, bStepSize: 2.6,
+    fbmOctaves: 7, fbmFalloff: 0.45,
+    depthLayers: 4, depthZSpread: 0.50, focalSpread: 0.85,
+    warpStrength: 0.70, warpLevels: 2, dustRatio: 0.42, accentRatio: 0.03,
+    markMode: 'ribbon', markScale: 1.6, markJitter: 0.02, markDropout: 0.0,
+    materialMode: 'wet', shadingStrength: 0.22, depthContrast: 0.65, edgeGlint: 0.22, shadowWash: 0.08,
+    ridgeDetail: 0.18, ridgeThreshold: 0.42, ridgeScale: 6.0, ridgeAlphaBoost: 1.4, ridgeWeightBoost: 1.15,
+    growth: 0.05, branchChance: 0.008, branchLength: 0.16, branchAngle: 0.45, branchMax: 1,
+    spacingDiscipline: 0.10, avoidGridSize: 64, maxCellDensity: 12, stopOnCrowd: false,
+    organCount: 2, organStrength: 0.35, organRadius: 0.36, organSpin: 1.0, organSeed: 31,
+    maskMode: 'void', maskStrength: 0.22, maskSoftness: 0.26, maskScale: 1.0, maskRotation: 0.0, maskInvert: false,
+    curlBlend: 0.0, curlEps: 2.0, layerPasses: 3, detailMult: 2.5
+  },
+  // Near-monochrome — crisp angular fBm, high accent ratio, no atmosphere
+  'Ink & Bone': {
+    aHue: 200, aSaturation:  4, aAlpha: 14, aWeight: 0.65,
+    aAngleBias:  0.45, aTurbulence: 2.0, aNoiseScale: 0.0015, aStepSize: 2.1,
+    bHue:   0, bSaturation:  0, bAlpha: 10, bWeight: 0.58,
+    bAngleBias: -0.65, bTurbulence: 2.4, bNoiseScale: 0.0018, bStepSize: 1.9,
+    fbmOctaves: 4, fbmFalloff: 0.30,
+    depthLayers: 2, depthZSpread: 0.70, focalSpread: 0.60,
+    warpStrength: 0.12, warpLevels: 1, dustRatio: 0.12, accentRatio: 0.10,
+    markMode: 'scratch', markScale: 0.85, markJitter: 0.65, markDropout: 0.32,
+    materialMode: 'charcoal', shadingStrength: 0.45, depthContrast: 0.40, edgeGlint: 0.08, shadowWash: 0.35,
+    ridgeDetail: 0.0, ridgeThreshold: 0.40, ridgeScale: 4.0, ridgeAlphaBoost: 1.5, ridgeWeightBoost: 1.2,
+    growth: 0.0, branchChance: 0.010, branchLength: 0.16, branchAngle: 0.60, branchMax: 1,
+    spacingDiscipline: 0.55, avoidGridSize: 42, maxCellDensity: 5, stopOnCrowd: true,
+    organCount: 0, organStrength: 0.0, organRadius: 0.20, organSpin: 0.0, organSeed: 41,
+    maskMode: 'none', maskStrength: 0.0, maskSoftness: 0.18, maskScale: 1.0, maskRotation: 0.0, maskInvert: false,
+    curlBlend: 0.0, curlEps: 2.0, layerPasses: 1, detailMult: 1.5
+  },
+  // Red-orange-yellow volcanic heat — curl flow, intense saturation, bg haze
+  'Thermal': {
+    aHue:  12, aSaturation: 55, aAlpha: 10, aWeight: 0.60,
+    aAngleBias:  0.30, aTurbulence: 3.0, aNoiseScale: 0.0013, aStepSize: 2.4,
+    bHue:  28, bSaturation: 48, bAlpha:  8, bWeight: 0.58,
+    bAngleBias: -0.50, bTurbulence: 3.8, bNoiseScale: 0.0015, bStepSize: 2.1,
+    fbmOctaves: 5, fbmFalloff: 0.42,
+    depthLayers: 3, depthZSpread: 0.45, focalSpread: 0.70,
+    warpStrength: 0.55, warpLevels: 1, dustRatio: 0.22, accentRatio: 0.06,
+    markMode: 'ribbon', markScale: 1.25, markJitter: 0.04, markDropout: 0.0,
+    materialMode: 'wet', shadingStrength: 0.42, depthContrast: 0.50, edgeGlint: 0.35, shadowWash: 0.14,
+    ridgeDetail: 0.28, ridgeThreshold: 0.36, ridgeScale: 4.5, ridgeAlphaBoost: 1.6, ridgeWeightBoost: 1.3,
+    growth: 0.18, branchChance: 0.012, branchLength: 0.20, branchAngle: 0.78, branchMax: 1,
+    spacingDiscipline: 0.20, avoidGridSize: 50, maxCellDensity: 9, stopOnCrowd: false,
+    organCount: 4, organStrength: 0.65, organRadius: 0.18, organSpin: 1.0, organSeed: 53,
+    maskMode: 'band', maskStrength: 0.18, maskSoftness: 0.20, maskScale: 1.0, maskRotation: 0.08, maskInvert: false,
+    curlBlend: 1.0, curlEps: 2.5, layerPasses: 2, detailMult: 2.0
+  },
+  // Warm cream-ochre, tight curl — dense interlaced filaments like neural/fungal networks
+  'Mycelium': {
+    aHue:  42, aSaturation: 20, aAlpha:  9, aWeight: 0.52,
+    aAngleBias:  0.05, aTurbulence: 1.5, aNoiseScale: 0.0014, aStepSize: 1.9,
+    bHue:  38, bSaturation: 14, bAlpha:  7, bWeight: 0.48,
+    bAngleBias:  0.12, bTurbulence: 1.8, bNoiseScale: 0.0017, bStepSize: 1.7,
+    fbmOctaves: 7, fbmFalloff: 0.52,
+    depthLayers: 3, depthZSpread: 0.55, focalSpread: 0.55,
+    warpStrength: 0.20, warpLevels: 1, dustRatio: 0.18, accentRatio: 0.04,
+    markMode: 'filament', markScale: 0.85, markJitter: 0.12, markDropout: 0.06,
+    materialMode: 'matte', shadingStrength: 0.28, depthContrast: 0.35, edgeGlint: 0.12, shadowWash: 0.10,
+    ridgeDetail: 0.70, ridgeThreshold: 0.28, ridgeScale: 2.4, ridgeAlphaBoost: 1.9, ridgeWeightBoost: 1.35,
+    growth: 0.65, branchChance: 0.018, branchLength: 0.28, branchAngle: 0.82, branchMax: 3,
+    spacingDiscipline: 0.28, avoidGridSize: 38, maxCellDensity: 8, stopOnCrowd: false,
+    organCount: 6, organStrength: 0.85, organRadius: 0.16, organSpin: 0.75, organSeed: 67,
+    maskMode: 'cell', maskStrength: 0.26, maskSoftness: 0.16, maskScale: 1.35, maskRotation: 0.0, maskInvert: false,
+    curlBlend: 1.0, curlEps: 1.2, layerPasses: 3, detailMult: 2.5
+  },
+  // Electric cyan-blue, very broad curl — sweeping discharge / galactic arm feel
+  'Plasma': {
+    aHue: 192, aSaturation: 65, aAlpha:  7, aWeight: 0.48,
+    aAngleBias:  0.45, aTurbulence: 2.8, aNoiseScale: 0.0009, aStepSize: 3.0,
+    bHue: 215, bSaturation: 55, bAlpha:  5, bWeight: 0.43,
+    bAngleBias: -0.65, bTurbulence: 3.5, bNoiseScale: 0.0011, bStepSize: 2.6,
+    fbmOctaves: 5, fbmFalloff: 0.48,
+    depthLayers: 4, depthZSpread: 0.48, focalSpread: 0.82,
+    warpStrength: 0.22, warpLevels: 1, dustRatio: 0.38, accentRatio: 0.03,
+    markMode: 'ribbon', markScale: 1.45, markJitter: 0.02, markDropout: 0.0,
+    materialMode: 'wet', shadingStrength: 0.30, depthContrast: 0.70, edgeGlint: 0.40, shadowWash: 0.06,
+    ridgeDetail: 0.22, ridgeThreshold: 0.40, ridgeScale: 7.0, ridgeAlphaBoost: 1.5, ridgeWeightBoost: 1.2,
+    growth: 0.08, branchChance: 0.008, branchLength: 0.18, branchAngle: 0.55, branchMax: 1,
+    spacingDiscipline: 0.12, avoidGridSize: 58, maxCellDensity: 10, stopOnCrowd: false,
+    organCount: 3, organStrength: 0.70, organRadius: 0.30, organSpin: 1.2, organSeed: 79,
+    maskMode: 'archipelago', maskStrength: 0.20, maskSoftness: 0.28, maskScale: 1.2, maskRotation: 0.0, maskInvert: false,
+    curlBlend: 1.0, curlEps: 5.2, layerPasses: 3, detailMult: 2.0
+  }
+};
+
+const RECIPES = {
+  'Biological Nests': {
+    preset: 'Mycelium',
+    values: {
+      growth: 0.85, branchChance: 0.022, branchLength: 0.34, branchAngle: 0.95, branchMax: 4,
+      ridgeDetail: 0.82, spacingDiscipline: 0.42,
+      organCount: 7, organStrength: 1.05, organRadius: 0.17, organSpin: 0.8,
+      maskMode: 'cell', maskStrength: 0.35, maskSoftness: 0.14, maskScale: 1.45,
+      markMode: 'filament', markScale: 0.75, markJitter: 0.16, markDropout: 0.04,
+      materialMode: 'matte', shadingStrength: 0.34, depthContrast: 0.42, edgeGlint: 0.10, shadowWash: 0.10,
+      detailMult: 2.5
+    }
+  },
+  'Organic Tissue': {
+    preset: 'Organic',
+    values: {
+      curlBlend: 0.85, ridgeDetail: 0.45, growth: 0.55,
+      branchChance: 0.016, branchLength: 0.26,
+      organCount: 5, organStrength: 0.75, organRadius: 0.22,
+      maskMode: 'cell', maskStrength: 0.26, maskSoftness: 0.22, maskScale: 1.05,
+      markMode: 'ribbon', markScale: 1.45, markJitter: 0.06, markDropout: 0.0,
+      materialMode: 'wet', shadingStrength: 0.48, depthContrast: 0.45, edgeGlint: 0.22, shadowWash: 0.14,
+      spacingDiscipline: 0.25, detailMult: 2.0
+    }
+  },
+  'Mineral Faults': {
+    preset: 'Geological',
+    values: {
+      growth: 0.05, ridgeDetail: 0.85, ridgeScale: 7.0, ridgeThreshold: 0.38,
+      spacingDiscipline: 0.48, avoidGridSize: 72,
+      organCount: 3, organStrength: 0.65, organRadius: 0.32, organSpin: 0.45,
+      maskMode: 'fissure', maskStrength: 0.55, maskSoftness: 0.16, maskScale: 1.1, maskRotation: -0.25,
+      markMode: 'scratch', markScale: 0.9, markJitter: 0.45, markDropout: 0.24,
+      materialMode: 'mineral', shadingStrength: 0.75, depthContrast: 0.62, edgeGlint: 0.32, shadowWash: 0.32,
+      detailMult: 1.75
+    }
+  },
+  'Electric Plasma': {
+    preset: 'Plasma',
+    values: {
+      growth: 0.42, branchChance: 0.02, branchAngle: 1.1, branchLength: 0.26,
+      curlEps: 5.8, organCount: 5, organStrength: 1.15, organRadius: 0.36, organSpin: 1.35,
+      maskMode: 'archipelago', maskStrength: 0.30, maskSoftness: 0.30, maskScale: 1.35,
+      markMode: 'ribbon', markScale: 1.7, markJitter: 0.02, markDropout: 0.0,
+      materialMode: 'wet', shadingStrength: 0.36, depthContrast: 0.75, edgeGlint: 0.48, shadowWash: 0.08,
+      spacingDiscipline: 0.18, detailMult: 2.25
+    }
+  },
+  'Dry Etching': {
+    preset: 'Ink & Bone',
+    values: {
+      growth: 0.25, branchChance: 0.012, ridgeDetail: 0.35,
+      accentRatio: 0.16, spacingDiscipline: 0.75, stopOnCrowd: true,
+      organCount: 0, maskMode: 'band', maskStrength: 0.34, maskSoftness: 0.12, maskScale: 0.9, maskRotation: 0.04,
+      markMode: 'scratch', markScale: 0.75, markJitter: 0.85, markDropout: 0.42,
+      materialMode: 'charcoal', shadingStrength: 0.62, depthContrast: 0.45, edgeGlint: 0.08, shadowWash: 0.42,
+      detailMult: 1.5
+    }
+  },
+  'Central Void': {
+    preset: 'Cosmic',
+    values: {
+      maskMode: 'void', maskStrength: 0.65, maskSoftness: 0.18, maskScale: 1.0, maskInvert: false,
+      organCount: 3, organStrength: 0.55, organRadius: 0.32,
+      markMode: 'ribbon', markScale: 1.8, markJitter: 0.02, markDropout: 0.0,
+      materialMode: 'wet', shadingStrength: 0.26, depthContrast: 0.78, edgeGlint: 0.34, shadowWash: 0.05,
+      spacingDiscipline: 0.18, detailMult: 2.0
+    }
+  },
+  'Vertical Fissure': {
+    preset: 'Geological',
+    values: {
+      maskMode: 'fissure', maskStrength: 0.75, maskSoftness: 0.10, maskScale: 1.0, maskRotation: -0.08,
+      ridgeDetail: 0.9, ridgeScale: 8.0, growth: 0.04,
+      markMode: 'scratch', markScale: 0.85, markJitter: 0.50, markDropout: 0.28,
+      materialMode: 'mineral', shadingStrength: 0.85, depthContrast: 0.65, edgeGlint: 0.38, shadowWash: 0.36,
+      spacingDiscipline: 0.55, detailMult: 1.75
+    }
+  },
+  'Cell Chamber': {
+    preset: 'Organic',
+    values: {
+      maskMode: 'cell', maskStrength: 0.55, maskSoftness: 0.16, maskScale: 1.25,
+      growth: 0.55, ridgeDetail: 0.55, organCount: 6, organStrength: 0.9,
+      markMode: 'ribbon', markScale: 1.35, markJitter: 0.06, markDropout: 0.0,
+      materialMode: 'wet', shadingStrength: 0.46, depthContrast: 0.48, edgeGlint: 0.20, shadowWash: 0.16,
+      detailMult: 2.0
+    }
+  }
+};
+
+// ── Palettes ──────────────────────────────────────────────────────────────────
+// Colour-only overrides. Applied on top of any preset or recipe without
+// touching structure, mask, mark, or material. Each palette pairs field A
+// (the "call") and field B (the "response") using complementary, analogous,
+// or split-complementary hue relationships chosen to feel intentional.
+const PALETTES = {
+  // Warm neutral cream against soft shadow — near-monochrome
+  'Bone': {
+    aHue:  38, aSaturation:  8, aAlpha: 12,
+    bHue:  22, bSaturation:  4, bAlpha:  9
+  },
+  // Rust and slate — classic warm/cool complementary
+  'Iron Oxide': {
+    aHue:  18, aSaturation: 55, aAlpha: 11,
+    bHue: 208, bSaturation: 32, bAlpha:  8
+  },
+  // Wet stone, moss, and copper — earth analogues with a warm accent
+  'Petrichor': {
+    aHue: 148, aSaturation: 32, aAlpha: 10,
+    bHue:  28, bSaturation: 42, bAlpha:  7
+  },
+  // Deep marine teal with phosphorescent bloom — analogous cool
+  'Deep Sea': {
+    aHue: 188, aSaturation: 48, aAlpha:  9,
+    bHue: 156, bSaturation: 62, bAlpha:  6
+  },
+  // Amber sunlight against violet dusk — split complementary
+  'Solar': {
+    aHue:  42, aSaturation: 65, aAlpha: 10,
+    bHue: 268, bSaturation: 38, bAlpha:  7
+  },
+  // Patinated bronze — muted teal/green against warm brown
+  'Verdigris': {
+    aHue: 162, aSaturation: 38, aAlpha: 10,
+    bHue:  32, bSaturation: 22, bAlpha:  8
+  },
+  // Glowing coal against soot — hot analogous warm
+  'Ember': {
+    aHue:   8, aSaturation: 72, aAlpha:  9,
+    bHue: 348, bSaturation: 45, bAlpha:  7
+  },
+  // Classic cyanotype blueprint — deep blue against parchment
+  'Cyanotype': {
+    aHue: 218, aSaturation: 65, aAlpha: 11,
+    bHue:  46, bSaturation: 18, bAlpha:  6
+  },
+  // Cream, burgundy, and moss — mushroom / lichen tones
+  'Mycology': {
+    aHue:  40, aSaturation: 22, aAlpha: 10,
+    bHue: 348, bSaturation: 42, bAlpha:  7
+  },
+  // Magenta / emerald split — luminous aurora
+  'Aurora': {
+    aHue: 302, aSaturation: 55, aAlpha:  8,
+    bHue: 148, bSaturation: 58, bAlpha:  6
+  }
+};
+
+// ── Tooltips ──────────────────────────────────────────────────────────────────
+// Applied to every GUI controller as a native browser `title` attribute.
+// Keyed by the P property name (or action name for buttons). Hover any
+// slider/dropdown/button label to see what it does and rough value guidance.
+const TOOLTIPS = {
+  // Field A / B — same descriptions apply to both fields
+  aParticles: 'Number of particle traces in the "call" field. More particles = denser image, slower render.',
+  aSteps: 'Steps per particle in field A. Longer = more sweeping lines.',
+  aStepSize: 'Pixel distance per step for field A. Larger = coarser, faster; smaller = fine detail.',
+  aNoiseScale: 'Spatial frequency of the field A noise. Low (0.0005) = broad flowing shapes; high (0.003) = tight detail.',
+  aNoiseOffset: 'Shifts field A into a different region of the noise volume without changing the seed.',
+  aAngleBias: 'Base flow direction for field A (radians). 0 = rightward, PI/2 = downward.',
+  aTurbulence: 'How strongly noise deviates field A from its angle bias. Higher = more curl.',
+  aAlpha: 'Stroke opacity for field A. Low (5) = ghostly build-up; high (30) = solid marks.',
+  aWeight: 'Stroke thickness for field A.',
+  aHue: 'Base colour for field A (0–360). Only visible when saturation > 0.',
+  aSaturation: 'Colour intensity for field A. 0 = greyscale, 100 = full colour.',
+  bParticles: 'Number of particle traces in the "response" field.',
+  bSteps: 'Steps per particle in field B.',
+  bStepSize: 'Pixel distance per step for field B.',
+  bNoiseScale: 'Spatial frequency of the field B noise.',
+  bNoiseOffset: 'Shifts field B into a different region of the noise volume.',
+  bAngleBias: 'Base flow direction for field B. Set opposite to A for tension.',
+  bTurbulence: 'How strongly noise deviates field B from its angle bias.',
+  bAlpha: 'Stroke opacity for field B.',
+  bWeight: 'Stroke thickness for field B.',
+  bHue: 'Base colour for field B.',
+  bSaturation: 'Colour intensity for field B.',
+
+  // Composition
+  focalX: 'Horizontal centre of density (0 = left edge, 1 = right edge).',
+  focalY: 'Vertical centre of density (0 = top, 1 = bottom).',
+  focalSpread: 'Falloff radius. Low = tight cluster; high = evenly spread.',
+
+  // Vortex
+  vortexX: 'Horizontal position of the vortex attractor.',
+  vortexY: 'Vertical position of the vortex attractor.',
+  vortexStrength: 'Vortex intensity. 0 = disabled; positive = clockwise; negative = counter-clockwise.',
+  vortexFalloff: 'Vortex reach. Lower = tighter spiral, higher = broad influence.',
+
+  // Depth & fBm
+  fbmOctaves: 'Noise complexity. 1 = smooth Perlin; 6–8 = rich fractal detail.',
+  fbmFalloff: 'How much each octave contributes. 0.3 = rough/angular; 0.7 = soft/organic.',
+  depthLayers: 'Number of stratified Z-slices. 1 = flat; 2–5 = layered depth.',
+  depthZSpread: 'How far apart depth layers sit in the noise volume.',
+  warpStrength: 'Distorts input coordinates before sampling noise. 0 = off; 1+ = folded/cave-like.',
+  warpLevels: '1 = single warp; 2 = warp-of-warp (deeper turbulence, slower).',
+  dustRatio: 'Fraction of particles drawn as long faint atmospheric wisps.',
+  accentRatio: 'Fraction drawn as short bold foreground accents.',
+
+  // Mark-making
+  markMode: 'Surface language: filament (flowing), ribbon (broad/layered), scratch (broken/etched).',
+  markScale: 'Overall mark expansion for ribbon/scratch modes.',
+  markJitter: 'Positional roughness. Mostly affects scratch mode.',
+  markDropout: 'Segment dropout probability for broken marks (scratch mode).',
+
+  // Material / lighting
+  materialMode: 'Surface material: matte (flat), mineral (rocky highlights), wet (glossy), charcoal (dry/dark).',
+  shadingStrength: 'Local slope-based light/shade intensity. 0 = flat; 1+ = strong relief.',
+  depthContrast: 'Separates near/far layers via alpha and weight. Higher = more dimensional.',
+  edgeGlint: 'Bright highlight pass on ridges and sharp slopes.',
+  shadowWash: 'Dark under-stroke wash for engraved / raised feel.',
+
+  // Curl
+  curlBlend: '0 = standard noise angle; 1 = pure curl (iso-contours); 0.5 = hybrid.',
+  curlEps: 'Sampling distance for curl derivatives. Larger = broader swirls.',
+  layerPasses: '1 = main only; 2 = + background haze; 3 = + foreground detail pass.',
+
+  // Ridges
+  ridgeDetail: 'Emphasis on noise-gradient ridges (veins, faults). 0 = off.',
+  ridgeThreshold: 'Higher values isolate only the sharpest ridges.',
+  ridgeScale: 'Gradient probe distance. Larger = broader membrane/fault reads.',
+  ridgeAlphaBoost: 'Extra opacity multiplier for particles born on ridges.',
+  ridgeWeightBoost: 'Extra thickness multiplier for particles born on ridges.',
+
+  // Growth
+  growth: '0 = single paths; 1 = organic side-branch networks.',
+  branchChance: 'Probability per candidate step that a branch spawns.',
+  branchLength: 'Child branch length as fraction of parent length.',
+  branchAngle: 'Initial angle at which child branches diverge (radians).',
+  branchMax: 'Max children per parent trace.',
+
+  // Spacing
+  spacingDiscipline: '0 = free overdraw; 1 = strongly avoid already-dense cells.',
+  avoidGridSize: 'Density cell size in pixels. Smaller = finer avoidance.',
+  maxCellDensity: 'Threshold where avoidance / stop behaviour kicks in.',
+  stopOnCrowd: 'Stop traces that enter already-crowded regions.',
+
+  // Organs
+  organCount: 'Number of invisible local field attractors.',
+  organStrength: 'How strongly organs bend passing particles.',
+  organRadius: 'Organ influence radius as fraction of canvas size.',
+  organSpin: '-1 = reverse swirl; 0 = radial; 1 = swirl.',
+  organSeed: 'Layout salt. Change to reposition organs without changing the artwork seed.',
+
+  // Masks
+  maskMode: 'Composition mask: void (central hole), fissure (vertical seam), band (horizontal), cell (ring), archipelago (islands).',
+  maskStrength: '0 = disabled; 1 = hard compositional constraint.',
+  maskSoftness: 'Higher values = softer, more atmospheric mask edges.',
+  maskScale: 'Pattern scale for procedural masks.',
+  maskRotation: 'Mask rotation in radians.',
+  maskInvert: 'Flip allowed and rejected regions.',
+
+  // Render
+  detailMult: 'Multiplies particle count × step length together. 1 = base, 2 = rich, 3 = archival (slow).',
+  batchPerFrame: 'Particles drawn per frame. Higher = faster render, less smooth preview.',
+
+  // Actions
+  start: 'Render the current settings at the current seed.',
+  generate: 'Pick a new random seed and render.',
+  save: 'Save the current canvas as a full-resolution PNG.',
+  mutate: 'Nudge parameters slightly for a nearby variant. Then press Start Render.',
+
+  // Variation
+  mutationAmount: 'How far mutations drift. 0.05 = tiny nudge; 1.0 = strong family variation.',
+  mutationTarget: 'Which parameter group mutations affect. Use `color` off + `Lock seed` on to compare structure only.',
+  lockSeed: 'Keep the same seed while mutating style, so you can compare style differences directly.'
+};
+
+let pg, guiInstance;
+let drawnA = 0, drawnB = 0, done = false, renderPhase = 0, renderStarted = HEADLESS;
+let _effAP = 0, _effBP = 0; // effective particle counts for current render (P.xParticles × detailMult)
+let densityGrid = [], densityCols = 0, densityRows = 0, densityCellSize = 48;
+let organs = [];
+
+function setup() {
+  // Apply style config.
+  // Priority: P defaults < style-config.json < window.__STYLE_CONFIG__
+  //
+  // Synchronous XHR works with file:// protocol (Chrome returns status 0
+  // for a successful local file read). This avoids the fetch/preload
+  // approach, which hangs on file:// origins.
+  try {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', './style-config.json', false /* synchronous */);
+    xhr.send(null);
+    if ((xhr.status === 200 || xhr.status === 0) && xhr.responseText) {
+      Object.assign(P, JSON.parse(xhr.responseText));
+    }
+  } catch (e) {
+    // File unavailable — P defaults remain in effect
+  }
+  if (window.__STYLE_CONFIG__ && typeof window.__STYLE_CONFIG__ === 'object' &&
+      Object.keys(window.__STYLE_CONFIG__).length > 0) {
+    Object.assign(P, window.__STYLE_CONFIG__);
+  }
+
+  // Headless: max out render speed; GUI is suppressed below
+  if (HEADLESS) {
+    P.batchPerFrame = 500;
+  }
+
+  let cnv = createCanvas(DISPLAY_SIZE, DISPLAY_SIZE);
+  cnv.parent(document.body);
+
+  pg = createGraphics(CANVAS_SIZE, CANVAS_SIZE);
+  pg.colorMode(HSB, 360, 100, 100, 255);
+  pg.background(0, 0, 0);
+  pg.noLoop();
+
+  colorMode(HSB, 360, 100, 100, 255);
+  background(0, 0, 0);
+  frameRate(60);
+
+  if (!HEADLESS) {
+    buildGUI();
+    noLoop();
+  }
+
+  // Seed both noise and random for a fully deterministic first render
+  randomSeed(activeSeed);
+  noiseSeed(activeSeed);
+  noiseDetail(P.fbmOctaves, P.fbmFalloff);
+}
+
+function buildGUI() {
+  guiInstance = new dat.GUI({ width: 280 });
+  const gui = guiInstance;
+  const fP = gui.addFolder('★  Presets');
+  fP.open();
+  const _presetBtns = {};
+  Object.keys(PRESETS).forEach(name => {
+    _presetBtns[name] = () => applyPreset(name);
+    fP.add(_presetBtns, name);
+  });
+
+  const fR = gui.addFolder('★  Recipes');
+  fR.open();
+  const _recipeBtns = {};
+  Object.keys(RECIPES).forEach(name => {
+    _recipeBtns[name] = () => applyRecipe(name);
+    fR.add(_recipeBtns, name);
+  });
+
+  const fPal = gui.addFolder('★  Palettes');
+  const _palBtns = {};
+  Object.keys(PALETTES).forEach(name => {
+    _palBtns[name] = () => applyPalette(name);
+    fPal.add(_palBtns, name);
+  });
+
+  const fM = gui.addFolder('★  Variation');
+  fM.open();
+  fM.add(P, 'mutationAmount', 0.05, 1.0, 0.05).name('Mutation amount');
+  fM.add(P, 'mutationTarget', ['all', 'structure', 'surface', 'composition', 'color']).name('Mutation target');
+  fM.add(P, 'lockSeed').name('Lock seed');
+  fM.add(P, 'mutate').name('✣  Mutate Current');
+
+  const fA = gui.addFolder('Field A — Call');
+  fA.add(P, 'aParticles',    500,  10000, 100    ).name('Particles');
+  fA.add(P, 'aSteps',         50,   1500,  10    ).name('Steps');
+  fA.add(P, 'aStepSize',     0.5,    8.0,  0.1   ).name('Step size');
+  fA.add(P, 'aNoiseScale', 0.0001, 0.005, 0.0001 ).name('Noise scale');
+  fA.add(P, 'aNoiseOffset',    0,    200,   0.1  ).name('Noise offset');
+  fA.add(P, 'aAngleBias',  -Math.PI, Math.PI, 0.01).name('Angle bias');
+  fA.add(P, 'aTurbulence',   0.1,    8.0,  0.05  ).name('Turbulence');
+  fA.add(P, 'aAlpha',          1,     80,    1   ).name('Opacity');
+  fA.add(P, 'aWeight',       0.1,    3.0,  0.05  ).name('Weight');
+  fA.add(P, 'aHue',            0,    360,    1   ).name('Hue');
+  fA.add(P, 'aSaturation',     0,    100,    1   ).name('Saturation');
+
+  const fB = gui.addFolder('Field B — Response');
+  fB.add(P, 'bParticles',    500,  10000, 100    ).name('Particles');
+  fB.add(P, 'bSteps',         50,   1500,  10    ).name('Steps');
+  fB.add(P, 'bStepSize',     0.5,    8.0,  0.1   ).name('Step size');
+  fB.add(P, 'bNoiseScale', 0.0001, 0.005, 0.0001 ).name('Noise scale');
+  fB.add(P, 'bNoiseOffset',    0,    200,   0.1  ).name('Noise offset');
+  fB.add(P, 'bAngleBias',  -Math.PI, Math.PI, 0.01).name('Angle bias');
+  fB.add(P, 'bTurbulence',   0.1,    8.0,  0.05  ).name('Turbulence');
+  fB.add(P, 'bAlpha',          1,     80,    1   ).name('Opacity');
+  fB.add(P, 'bWeight',       0.1,    3.0,  0.05  ).name('Weight');
+  fB.add(P, 'bHue',            0,    360,    1   ).name('Hue');
+  fB.add(P, 'bSaturation',     0,    100,    1   ).name('Saturation');
+
+  const fC = gui.addFolder('Composition');
+  fC.add(P, 'focalX',      0,    1, 0.01).name('Focal X');
+  fC.add(P, 'focalY',      0,    1, 0.01).name('Focal Y');
+  fC.add(P, 'focalSpread', 0.05, 2, 0.01).name('Focal spread');
+
+  const fV = gui.addFolder('Vortex');
+  fV.add(P, 'vortexX',        0,  1, 0.01).name('X');
+  fV.add(P, 'vortexY',        0,  1, 0.01).name('Y');
+  fV.add(P, 'vortexStrength', -8, 8, 0.01).name('Strength');
+  fV.add(P, 'vortexFalloff', 0.02, 1.0, 0.01).name('Falloff');
+
+  const fD = gui.addFolder('Depth & Texture');
+  fD.add(P, 'fbmOctaves',    1,   8,    1).name('fBm octaves');
+  fD.add(P, 'fbmFalloff',  0.1, 0.9, 0.05).name('fBm falloff');
+  fD.add(P, 'depthLayers',   1,   5,    1).name('Depth layers');
+  fD.add(P, 'depthZSpread', 0.05, 1.0, 0.05).name('Z spread');
+  fD.add(P, 'warpStrength',  0,  3.0, 0.05).name('Warp strength');
+  fD.add(P, 'warpLevels',    1,   2,    1).name('Warp levels');
+  fD.add(P, 'dustRatio',     0,  0.6, 0.01).name('Dust ratio');
+  fD.add(P, 'accentRatio',   0,  0.3, 0.01).name('Accent ratio');
+  fD.add(P, 'markMode', ['filament', 'ribbon', 'scratch']).name('Mark mode');
+  fD.add(P, 'markScale',   0.25, 3.0, 0.05).name('Mark scale');
+  fD.add(P, 'markJitter',     0, 1.5, 0.05).name('Mark jitter');
+  fD.add(P, 'markDropout',    0, 0.8, 0.02).name('Mark dropout');
+  fD.add(P, 'materialMode', ['matte', 'mineral', 'wet', 'charcoal']).name('Material mode');
+  fD.add(P, 'shadingStrength', 0, 1.5, 0.05).name('Shading strength');
+  fD.add(P, 'depthContrast',   0, 1.5, 0.05).name('Depth contrast');
+  fD.add(P, 'edgeGlint',       0, 1.0, 0.05).name('Edge glint');
+  fD.add(P, 'shadowWash',      0, 1.0, 0.05).name('Shadow wash');
+  fD.add(P, 'curlBlend',     0,    1, 0.05).name('Curl blend');
+  fD.add(P, 'curlEps',       0.2,  8.0, 0.1).name('Curl epsilon');
+  fD.add(P, 'layerPasses',     1,    3,   1).name('Layer passes');
+
+  const fX = gui.addFolder('Experimental Controls');
+  fX.add(P, 'ridgeDetail',      0, 1.0, 0.05).name('Ridge detail');
+  fX.add(P, 'ridgeThreshold',   0, 1.0, 0.01).name('Ridge threshold');
+  fX.add(P, 'ridgeScale',     0.5, 10.0, 0.1).name('Ridge scale');
+  fX.add(P, 'ridgeAlphaBoost', 1, 4.0, 0.1).name('Ridge alpha');
+  fX.add(P, 'ridgeWeightBoost',1, 3.0, 0.1).name('Ridge weight');
+  fX.add(P, 'growth',          0, 1.0, 0.05).name('Growth');
+  fX.add(P, 'branchChance',    0, 0.05, 0.001).name('Branch chance');
+  fX.add(P, 'branchLength', 0.05, 0.6, 0.01).name('Branch length');
+  fX.add(P, 'branchAngle',  0.05, 1.6, 0.01).name('Branch angle');
+  fX.add(P, 'branchMax',       0,   6,    1).name('Branch max');
+  fX.add(P, 'spacingDiscipline', 0, 1.0, 0.05).name('Spacing discipline');
+  fX.add(P, 'avoidGridSize',   16, 120,    2).name('Avoid grid');
+  fX.add(P, 'maxCellDensity',   1,  24,    1).name('Max cell density');
+  fX.add(P, 'stopOnCrowd').name('Stop on crowd');
+  fX.add(P, 'organCount',       0,   8,    1).name('Field organs');
+  fX.add(P, 'organStrength',    0, 2.0, 0.05).name('Organ strength');
+  fX.add(P, 'organRadius',   0.05, 0.6, 0.01).name('Organ radius');
+  fX.add(P, 'organSpin',       -2,   2, 0.05).name('Organ spin');
+  fX.add(P, 'organSeed',        0, 999,    1).name('Organ seed');
+  fX.add(P, 'maskMode', ['none', 'void', 'fissure', 'band', 'cell', 'archipelago']).name('Mask mode');
+  fX.add(P, 'maskStrength',    0, 1.0, 0.05).name('Mask strength');
+  fX.add(P, 'maskSoftness', 0.02, 0.5, 0.01).name('Mask softness');
+  fX.add(P, 'maskScale',     0.4, 2.5, 0.05).name('Mask scale');
+  fX.add(P, 'maskRotation', -PI,  PI, 0.01).name('Mask rotation');
+  fX.add(P, 'maskInvert').name('Mask invert');
+
+  gui.add(P, 'detailMult',   0.5,  4.0, 0.5).name('Detail mult');
+  gui.add(P, 'batchPerFrame', 5, 200, 5).name('Draw speed');
+  gui.add(P, 'start').name('▶  Start Render');
+  gui.add(P, 'generate').name('⟳  New Seed + Start');
+  gui.add(P, 'save').name('↓  Save PNG');
+
+  applyTooltips();
+}
+
+// Walks every folder and controller in the dat.GUI instance and attaches
+// the matching TOOLTIPS entry as a native `title` attribute on the controller's
+// list-item element. Browsers render this as a hover tooltip. Property names
+// (e.g. `aParticles`, `markMode`, `start`) act as the tooltip key.
+function applyTooltips() {
+  if (!guiInstance) return;
+  const walk = (container) => {
+    const controllers = container.__controllers || [];
+    controllers.forEach(c => {
+      const text = TOOLTIPS[c.property];
+      if (text && c.__li) c.__li.setAttribute('title', text);
+    });
+    const folders = container.__folders || {};
+    Object.keys(folders).forEach(k => walk(folders[k]));
+  };
+  walk(guiInstance);
+}
+
+function applyPreset(name) {
+  if (!PRESETS[name]) return;
+  P.preset = name;
+  Object.assign(P, PRESETS[name]);
+  refreshGUI();
+  clearRenderSurface();
+}
+
+function applyRecipe(name) {
+  const recipe = RECIPES[name];
+  if (!recipe || !PRESETS[recipe.preset]) return;
+  P.preset = recipe.preset;
+  Object.assign(P, PRESETS[recipe.preset], recipe.values);
+  refreshGUI();
+  clearRenderSurface();
+}
+
+// Palette overrides only colour params (hue/saturation/alpha for both fields).
+// Structure, marks, materials, masks, and organs are preserved so a palette
+// can be layered on top of any preset or recipe.
+function applyPalette(name) {
+  const pal = PALETTES[name];
+  if (!pal) return;
+  Object.assign(P, pal);
+  refreshGUI();
+  clearRenderSurface();
+  console.log('Palette applied: ' + name + '. Press Start Render to draw.');
+}
+
+function clampParam(key, minValue, maxValue) {
+  P[key] = constrain(P[key], minValue, maxValue);
+}
+
+function nudgeParam(key, span, minValue, maxValue, amount) {
+  P[key] += random(-span, span) * amount;
+  clampParam(key, minValue, maxValue);
+}
+
+function maybePickMode(key, options, amount) {
+  if (random() < 0.16 * amount) {
+    P[key] = options[Math.floor(random(options.length))];
+  }
+}
+
+function mutateCurrent() {
+  const amount = constrain(P.mutationAmount || 0.35, 0.05, 1.0);
+  const target = P.mutationTarget || 'all';
+  const affects = group => target === 'all' || target === group;
+
+  randomSeed(Math.floor(Math.random() * 999999));
+  if (!P.lockSeed) activeSeed = Math.floor(Math.random() * 99999);
+
+  if (affects('structure')) {
+    nudgeParam('curlBlend', 0.22, 0, 1, amount);
+    nudgeParam('curlEps', 1.4, 0.2, 8.0, amount);
+    nudgeParam('warpStrength', 0.38, 0, 3.0, amount);
+    nudgeParam('ridgeDetail', 0.22, 0, 1.0, amount);
+    nudgeParam('growth', 0.22, 0, 1.0, amount);
+    nudgeParam('branchChance', 0.010, 0, 0.05, amount);
+    nudgeParam('organStrength', 0.34, 0, 2.0, amount);
+    nudgeParam('organRadius', 0.08, 0.05, 0.6, amount);
+    if (random() < 0.22 * amount) P.organSeed = Math.floor(random(0, 999));
+  }
+
+  if (affects('surface')) {
+    nudgeParam('markScale', 0.34, 0.25, 3.0, amount);
+    nudgeParam('markJitter', 0.24, 0, 1.5, amount);
+    nudgeParam('markDropout', 0.18, 0, 0.8, amount);
+    nudgeParam('shadingStrength', 0.28, 0, 1.5, amount);
+    nudgeParam('depthContrast', 0.25, 0, 1.5, amount);
+    nudgeParam('edgeGlint', 0.18, 0, 1.0, amount);
+    nudgeParam('shadowWash', 0.16, 0, 1.0, amount);
+    maybePickMode('markMode', ['filament', 'ribbon', 'scratch'], amount);
+    maybePickMode('materialMode', ['matte', 'mineral', 'wet', 'charcoal'], amount);
+  }
+
+  if (affects('composition')) {
+    nudgeParam('focalX', 0.10, 0, 1, amount);
+    nudgeParam('focalY', 0.10, 0, 1, amount);
+    nudgeParam('focalSpread', 0.18, 0.05, 2.0, amount);
+    nudgeParam('spacingDiscipline', 0.22, 0, 1.0, amount);
+    nudgeParam('maskStrength', 0.24, 0, 1.0, amount);
+    nudgeParam('maskSoftness', 0.08, 0.02, 0.5, amount);
+    nudgeParam('maskScale', 0.28, 0.4, 2.5, amount);
+    nudgeParam('maskRotation', 0.35, -Math.PI, Math.PI, amount);
+    maybePickMode('maskMode', ['none', 'void', 'fissure', 'band', 'cell', 'archipelago'], amount * 0.8);
+  }
+
+  if (affects('color')) {
+    nudgeParam('aHue', 18, 0, 360, amount);
+    nudgeParam('bHue', 18, 0, 360, amount);
+    nudgeParam('aSaturation', 12, 0, 100, amount);
+    nudgeParam('bSaturation', 12, 0, 100, amount);
+    nudgeParam('aAlpha', 4, 1, 80, amount);
+    nudgeParam('bAlpha', 4, 1, 80, amount);
+    P.aHue = (P.aHue + 360) % 360;
+    P.bHue = (P.bHue + 360) % 360;
+  }
+
+  P.preset = P.preset + ' variant';
+  refreshGUI();
+  clearRenderSurface();
+  console.log('Mutated current settings. Press Start Render to draw the variant. seed=' + activeSeed);
+}
+
+function refreshGUI() {
+  // Refresh all GUI sliders to reflect the new P values
+  if (guiInstance) {
+    for (let f in guiInstance.__folders) {
+      guiInstance.__folders[f].__controllers.forEach(c => c.updateDisplay());
+    }
+    guiInstance.__controllers.forEach(c => c.updateDisplay());
+  }
+}
+
+function clearRenderSurface() {
+  if (!pg) return;
+  renderStarted = false;
+  done = false;
+  drawnA = 0;
+  drawnB = 0;
+  renderPhase = 0;
+  pg.background(0, 0, 0);
+  background(0, 0, 0);
+  image(pg, 0, 0, DISPLAY_SIZE, DISPLAY_SIZE);
+  if (!HEADLESS) noLoop();
+}
+
+// Domain-warped noise lookup (Inigo Quilez technique).
+// Distorts the input coords using the noise field itself before sampling.
+// warpStrength=0 → plain noise. warpLevels=2 → warp-of-warp (deeply folded).
+function warpedNoise(nx, ny, nz) {
+  if (P.warpStrength === 0) return noise(nx, ny, nz);
+  // Level 1: offset (nx,ny) by sampling a shifted region of the same field
+  let wx  = noise(nx + 1.7,  ny + 9.2,  nz + 2.1);
+  let wy  = noise(nx + 8.3,  ny + 2.8,  nz + 5.7);
+  let wnx = nx + P.warpStrength * wx;
+  let wny = ny + P.warpStrength * wy;
+  if (P.warpLevels < 2) return noise(wnx, wny, nz);
+  // Level 2: warp the already-warped coords for turbulent cave-like structure
+  let wx2 = noise(wnx + 3.1, wny + 5.7, nz + 1.3);
+  let wy2 = noise(wnx + 6.4, wny + 1.2, nz + 8.4);
+  return noise(wnx + P.warpStrength * wx2, wny + P.warpStrength * wy2, nz);
+}
+
+function ridgeAmount(nx, ny, nz, noiseScale) {
+  if (P.ridgeDetail <= 0) return 0;
+  const eps = noiseScale * P.ridgeScale;
+  const dx = warpedNoise(nx + eps, ny, nz) - warpedNoise(nx - eps, ny, nz);
+  const dy = warpedNoise(nx, ny + eps, nz) - warpedNoise(nx, ny - eps, nz);
+  const gradient = sqrt(dx * dx + dy * dy) * 24;
+  const threshold = constrain(P.ridgeThreshold, 0, 0.98);
+  const ridge = constrain((gradient - threshold) / (1 - threshold), 0, 1);
+  return ridge * ridge * (3 - 2 * ridge) * P.ridgeDetail;
+}
+
+function fieldAngle(x, y, nz, cfg) {
+  const nx = x * cfg.noiseScale + cfg.noiseOffset;
+  const ny = y * cfg.noiseScale + cfg.noiseOffset + 3.7;
+  let stdAngle = cfg.angleBias + (warpedNoise(nx, ny, nz) - 0.5) * TWO_PI * cfg.turbulence;
+  let angle = stdAngle;
+  if (P.curlBlend > 0) {
+    const eps = cfg.noiseScale * P.curlEps;
+    const curlX =  warpedNoise(nx, ny + eps, nz) - warpedNoise(nx, ny - eps, nz);
+    const curlY = -(warpedNoise(nx + eps, ny, nz) - warpedNoise(nx - eps, ny, nz));
+    let curlAngle = atan2(curlY, curlX) + cfg.angleBias;
+    curlAngle += (warpedNoise(nx + 0.3, ny + 0.7, nz + 0.5) - 0.5) * cfg.turbulence * 0.25;
+    let diff = curlAngle - stdAngle;
+    if (diff >  PI) diff -= TWO_PI;
+    if (diff < -PI) diff += TWO_PI;
+    angle = stdAngle + diff * P.curlBlend;
+  }
+  if (P.organCount > 0 && P.organStrength !== 0 && organs.length > 0) {
+    const px = x / CANVAS_SIZE;
+    const py = y / CANVAS_SIZE;
+    for (let i = 0; i < organs.length; i++) {
+      const organ = organs[i];
+      const dx = px - organ.x;
+      const dy = py - organ.y;
+      const dist = sqrt(dx * dx + dy * dy);
+      if (dist < organ.radius) {
+        const falloff = pow(1 - dist / organ.radius, 2);
+        const base = atan2(dy, dx);
+        const tangential = base + HALF_PI * organ.spin;
+        angle += sin(tangential - angle) * organ.strength * falloff;
+      }
+    }
+  }
+  if (P.vortexStrength !== 0) {
+    const vx = (x / CANVAS_SIZE) - P.vortexX;
+    const vy = (y / CANVAS_SIZE) - P.vortexY;
+    const vdist = sqrt(vx * vx + vy * vy);
+    angle += P.vortexStrength / (vdist / P.vortexFalloff + 1.0);
+  }
+  return angle;
+}
+
+function drawBranch(seed, cfg, nz, hue, alpha, weight) {
+  const branchSteps = max(8, Math.floor(seed.parentSteps * P.branchLength * (0.75 + random() * 0.5)));
+  let x = seed.x;
+  let y = seed.y;
+  const side = random() < 0.5 ? -1 : 1;
+  const initialAngle = seed.angle + side * P.branchAngle * (0.65 + random() * 0.7);
+
+  pg.stroke(hue, cfg.saturation, 100, constrain(alpha * 0.62, 1, 180));
+  pg.strokeWeight(max(weight * 0.55, 0.18));
+  pg.noFill();
+  pg.beginShape();
+  pg.curveVertex(x, y);
+  depositDensity(x, y, 0.45);
+  for (let i = 0; i < branchSteps; i++) {
+    const field = fieldAngle(x, y, nz, cfg);
+    const t = min(i / max(branchSteps * 0.45, 1), 1);
+    const angle = initialAngle + (field - initialAngle) * t;
+    x += cos(angle) * cfg.stepSize * 0.82;
+    y += sin(angle) * cfg.stepSize * 0.82;
+    if (x < -CANVAS_SIZE * 0.1 || x > CANVAS_SIZE * 1.1 ||
+        y < -CANVAS_SIZE * 0.1 || y > CANVAS_SIZE * 1.1) break;
+    pg.curveVertex(x, y);
+    if (i % 3 === 0) depositDensity(x, y, 0.45);
+  }
+  pg.curveVertex(x, y);
+  pg.endShape();
+}
+
+function resetDensityGrid() {
+  densityCellSize = max(8, Math.floor(P.avoidGridSize || 48));
+  densityCols = Math.ceil(CANVAS_SIZE / densityCellSize);
+  densityRows = Math.ceil(CANVAS_SIZE / densityCellSize);
+  densityGrid = new Float32Array(densityCols * densityRows);
+}
+
+function hash01(n) {
+  return fract(sin(n * 127.1 + 311.7) * 43758.5453123);
+}
+
+function resetOrgans() {
+  organs = [];
+  const count = Math.floor(P.organCount || 0);
+  if (count <= 0 || P.organStrength === 0) return;
+  const salt = activeSeed * 0.013 + P.organSeed * 17.17;
+  for (let i = 0; i < count; i++) {
+    organs.push({
+      x: 0.12 + hash01(salt + i * 5.1) * 0.76,
+      y: 0.12 + hash01(salt + i * 7.3 + 2.0) * 0.76,
+      radius: P.organRadius * (0.72 + hash01(salt + i * 3.7 + 4.0) * 0.58),
+      strength: P.organStrength * (0.65 + hash01(salt + i * 6.9 + 8.0) * 0.7),
+      spin: P.organSpin * (hash01(salt + i * 9.1 + 12.0) < 0.5 ? -1 : 1)
+    });
+  }
+}
+
+function densityIndex(x, y) {
+  const cx = constrain(Math.floor(x / densityCellSize), 0, densityCols - 1);
+  const cy = constrain(Math.floor(y / densityCellSize), 0, densityRows - 1);
+  return cy * densityCols + cx;
+}
+
+function localDensity(x, y) {
+  if (P.spacingDiscipline <= 0 || densityGrid.length === 0) return 0;
+  return densityGrid[densityIndex(x, y)] || 0;
+}
+
+function depositDensity(x, y, amount) {
+  if (densityGrid.length === 0 || x < 0 || x >= CANVAS_SIZE || y < 0 || y >= CANVAS_SIZE) return;
+  densityGrid[densityIndex(x, y)] += amount;
+}
+
+function maskScore(x, y) {
+  if (P.maskMode === 'none' || P.maskStrength <= 0) return 1;
+  const cx = x / CANVAS_SIZE - 0.5;
+  const cy = y / CANVAS_SIZE - 0.5;
+  const c = cos(P.maskRotation);
+  const s = sin(P.maskRotation);
+  const rx = (cx * c - cy * s) * P.maskScale;
+  const ry = (cx * s + cy * c) * P.maskScale;
+  let score = 1;
+
+  if (P.maskMode === 'void') {
+    const d = sqrt(rx * rx + ry * ry);
+    score = smoothstep(0.18, 0.18 + P.maskSoftness, d);
+  } else if (P.maskMode === 'fissure') {
+    const seam = abs(rx + sin(ry * 9.0) * 0.045 + sin(ry * 21.0) * 0.018);
+    score = smoothstep(0.035, 0.035 + P.maskSoftness * 0.35, seam);
+  } else if (P.maskMode === 'band') {
+    const band = abs(ry + sin(rx * 5.0) * 0.06);
+    score = 1 - smoothstep(0.18, 0.18 + P.maskSoftness, band);
+  } else if (P.maskMode === 'cell') {
+    const d = sqrt(rx * rx + ry * ry);
+    const ring = abs(d - 0.34);
+    score = 1 - smoothstep(0.05, 0.05 + P.maskSoftness * 0.55, ring);
+    score = max(score, 1 - smoothstep(0.12, 0.12 + P.maskSoftness, d));
+  } else if (P.maskMode === 'archipelago') {
+    const islands = warpedNoise(rx * 2.5 + 12.1, ry * 2.5 + 4.7, P.organSeed * 0.031);
+    score = smoothstep(0.46, 0.46 + P.maskSoftness, islands);
+  }
+
+  if (P.maskInvert) score = 1 - score;
+  return constrain(lerp(1, score, P.maskStrength), 0, 1);
+}
+
+function smoothstep(edge0, edge1, x) {
+  const t = constrain((x - edge0) / max(edge1 - edge0, 0.0001), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function materialLighting(x, y, nz, cfg, depthZ, ridge) {
+  const eps = cfg.noiseScale * max(P.ridgeScale, 2.0);
+  const nx = x * cfg.noiseScale + cfg.noiseOffset;
+  const ny = y * cfg.noiseScale + cfg.noiseOffset + 3.7;
+  const dx = warpedNoise(nx + eps, ny, nz) - warpedNoise(nx - eps, ny, nz);
+  const dy = warpedNoise(nx, ny + eps, nz) - warpedNoise(nx, ny - eps, nz);
+  const light = constrain((dx * -0.62 + dy * -0.78) * 18, -1, 1);
+  const shade = constrain(P.shadingStrength || 0, 0, 2);
+  const glint = constrain(P.edgeGlint || 0, 0, 2);
+  const material = P.materialMode || 'matte';
+  let brightness = 92 + light * 24 * shade;
+  let alphaMul = 1 + max(light, 0) * shade * 0.18;
+  let weightMul = 1;
+  let glintAlpha = ridge * glint * 0.65;
+
+  if (material === 'mineral') {
+    brightness -= 6;
+    brightness += ridge * 18 * glint;
+    weightMul += ridge * 0.18;
+    glintAlpha *= 1.25;
+  } else if (material === 'wet') {
+    brightness += max(light, 0) * 18 * shade;
+    alphaMul += max(light, 0) * 0.18;
+    glintAlpha += max(light, 0) * glint * 0.18;
+  } else if (material === 'charcoal') {
+    brightness -= 18;
+    alphaMul += max(-light, 0) * shade * 0.12;
+    weightMul += max(-light, 0) * 0.10;
+    glintAlpha *= 0.45;
+  }
+
+  brightness -= (1 - depthZ) * 10 * constrain(P.depthContrast || 0, 0, 2);
+  return {
+    brightness: constrain(brightness, 18, 100),
+    alphaMul,
+    weightMul,
+    glintAlpha: constrain(glintAlpha, 0, 0.85)
+  };
+}
+
+function drawCurvePath(points, hue, saturation, brightness, alpha, weight) {
+  if (points.length < 2) return;
+  pg.stroke(hue, saturation, constrain(brightness, 0, 100), constrain(alpha, 1, 255));
+  pg.strokeWeight(max(weight, 0.2));
+  pg.noFill();
+  pg.beginShape();
+  pg.curveVertex(points[0].x, points[0].y);
+  for (let i = 0; i < points.length; i++) {
+    pg.curveVertex(points[i].x, points[i].y);
+  }
+  const last = points[points.length - 1];
+  pg.curveVertex(last.x, last.y);
+  pg.endShape();
+}
+
+function drawMarkPath(points, cfg, hue, alpha, weight, lighting) {
+  const mode = P.markMode || 'filament';
+  const scale = max(P.markScale || 1, 0.05);
+  const brightness = lighting ? lighting.brightness : 100;
+  const glintAlpha = lighting ? lighting.glintAlpha : 0;
+  if (P.shadowWash > 0) {
+    const washWeight = weight * scale * (mode === 'ribbon' ? 8.0 : 3.0);
+    drawCurvePath(points, hue, 0, 0, alpha * P.shadowWash * 0.22, washWeight);
+  }
+  if (mode === 'ribbon') {
+    drawCurvePath(points, hue, cfg.saturation, brightness * 0.78, alpha * 0.18, weight * scale * 7.0);
+    drawCurvePath(points, hue, cfg.saturation, brightness * 0.92, alpha * 0.42, weight * scale * 2.6);
+    drawCurvePath(points, hue, cfg.saturation, brightness, alpha * 0.75, weight * max(scale * 0.55, 0.25));
+    if (glintAlpha > 0) drawCurvePath(points, (hue + 8) % 360, cfg.saturation * 0.55, 100, alpha * glintAlpha, max(weight * 0.34, 0.12));
+    return;
+  }
+  if (mode === 'scratch') {
+    const jitter = P.markJitter * scale * 5.0;
+    const dropout = constrain(P.markDropout, 0, 0.95);
+    pg.stroke(hue, cfg.saturation, brightness, constrain(alpha * 1.25, 1, 255));
+    pg.strokeWeight(max(weight * scale * 0.7, 0.12));
+    for (let i = 1; i < points.length; i += 2) {
+      if (random() < dropout) continue;
+      const p0 = points[i - 1];
+      const p1 = points[i];
+      const jx0 = random(-jitter, jitter);
+      const jy0 = random(-jitter, jitter);
+      const jx1 = random(-jitter, jitter);
+      const jy1 = random(-jitter, jitter);
+      pg.line(p0.x + jx0, p0.y + jy0, p1.x + jx1, p1.y + jy1);
+    }
+    if (glintAlpha > 0) drawCurvePath(points, (hue + 10) % 360, cfg.saturation * 0.35, 100, alpha * glintAlpha * 0.55, max(weight * 0.22, 0.1));
+    return;
+  }
+  drawCurvePath(points, hue, cfg.saturation, brightness, alpha, weight * scale);
+  if (glintAlpha > 0) drawCurvePath(points, (hue + 8) % 360, cfg.saturation * 0.55, 100, alpha * glintAlpha, max(weight * 0.28, 0.1));
+}
+
+// Weighted random position biased toward focal point
+function seededPosition() {
+  let x, y, attempts = 0;
+  do {
+    x = random(0, CANVAS_SIZE);
+    y = random(0, CANVAS_SIZE);
+    let dx = (x / CANVAS_SIZE) - P.focalX;
+    let dy = (y / CANVAS_SIZE) - P.focalY;
+    let dist = sqrt(dx * dx + dy * dy);
+    let focalScore = exp(-dist * dist / (P.focalSpread * P.focalSpread));
+    let crowd = constrain(localDensity(x, y) / max(P.maxCellDensity, 1), 0, 1);
+    let spacingScore = 1 - crowd * P.spacingDiscipline * 0.9;
+    let compositionScore = maskScore(x, y);
+    attempts++;
+    if (random() < focalScore * spacingScore * compositionScore || attempts > 48) break;
+  } while (true);
+  return { x, y };
+}
+
+// depthZ: 0.0=far/background, 1.0=near/foreground.
+// At depthZ=0.5 with depthLayers=1, all depth factors are exactly 1.0 — legacy preserved.
+function drawParticle(cfg, depthZ) {
+  let { x, y } = seededPosition();
+
+  // Depth-modulated stroke properties — deeper layers are thinner and fainter
+  let depthAlpha  = cfg.alpha  * map(depthZ, 0, 1, 0.4, 1.6);
+  let depthWeight = cfg.weight * map(depthZ, 0, 1, 0.35, 1.65);
+  let numSteps    = cfg.steps;
+
+  // Stroke vocabulary tier — one deterministic random() call per particle
+  // cfg.dustRatio / cfg.accentRatio override P values (atmosphere passes set these to 0)
+  let effectiveDust   = (cfg.dustRatio   !== undefined) ? cfg.dustRatio   : P.dustRatio;
+  let effectiveAccent = (cfg.accentRatio !== undefined) ? cfg.accentRatio : P.accentRatio;
+  let r = random();
+  if (r < effectiveDust) {
+    // Long faint wisps: the atmospheric haze layer
+    depthAlpha  *= 0.28;
+    depthWeight  = 0.45;
+    numSteps     = Math.floor(cfg.steps * 2.0);
+  } else if (r < effectiveDust + effectiveAccent) {
+    // Short bold marks: crisp foreground accents
+    depthAlpha   = min(depthAlpha * 2.2, 220);
+    depthWeight  = max(depthWeight, 2.8);
+    numSteps     = Math.floor(cfg.steps * 0.28);
+  }
+
+  // Hue: position-based shift + cool(far) → warm(near) depth gradient
+  let hue = (cfg.hue + map(x + y, 0, CANVAS_SIZE * 2, -30, 30) + map(depthZ, 0, 1, -10, 10)) % 360;
+  if (hue < 0) hue += 360;
+
+  // nz: this particle's Z position in the 3D noise volume
+  // Field B's noiseOffset (47.3) × 0.005 offsets it to a distinct Z region from field A
+  let nz = cfg.noiseOffset * 0.005 + depthZ * P.depthZSpread;
+  let startNx = x * cfg.noiseScale + cfg.noiseOffset;
+  let startNy = y * cfg.noiseScale + cfg.noiseOffset + 3.7;
+  let ridge = ridgeAmount(startNx, startNy, nz, cfg.noiseScale);
+  if (ridge > 0) {
+    depthAlpha *= 1 + ridge * (P.ridgeAlphaBoost - 1);
+    depthWeight *= 1 + ridge * (P.ridgeWeightBoost - 1);
+    hue = (hue + ridge * 14) % 360;
+  }
+
+  const depthAlphaLift = map(depthZ, 0, 1, 0.72, 1.38);
+  const depthWeightLift = map(depthZ, 0, 1, 0.82, 1.26);
+  depthAlpha *= lerp(1, depthAlphaLift, constrain(P.depthContrast || 0, 0, 2));
+  depthWeight *= lerp(1, depthWeightLift, constrain(P.depthContrast || 0, 0, 2));
+  const lighting = materialLighting(x, y, nz, cfg, depthZ, ridge);
+  depthAlpha *= lighting.alphaMul;
+  depthWeight *= lighting.weightMul;
+
+  const points = [{ x, y }];
+  depositDensity(x, y, max(depthWeight, 0.2) * 0.45);
+
+  const branches = [];
+  const effectiveGrowth = (cfg.growth !== undefined) ? cfg.growth : P.growth;
+  const maxBranches = Math.floor(P.branchMax * effectiveGrowth);
+  const branchInterval = max(18, Math.floor(numSteps / 18));
+
+  for (let s = 0; s < numSteps; s++) {
+    const angle = fieldAngle(x, y, nz, cfg);
+
+    if (effectiveGrowth > 0 && branches.length < maxBranches && s > 20 && s % branchInterval === 0) {
+      const ridgeBias = 0.55 + ridge * 1.45;
+      if (random() < P.branchChance * effectiveGrowth * ridgeBias) {
+        branches.push({ x, y, angle, parentSteps: numSteps });
+      }
+    }
+
+    x += cos(angle) * cfg.stepSize;
+    y += sin(angle) * cfg.stepSize;
+
+    if (x < -CANVAS_SIZE * 0.1 || x > CANVAS_SIZE * 1.1 ||
+        y < -CANVAS_SIZE * 0.1 || y > CANVAS_SIZE * 1.1) break;
+
+    if (P.maskStrength > 0 && s > 12 && random() > maskScore(x, y)) break;
+
+    if (P.stopOnCrowd && P.spacingDiscipline > 0 && s > 18) {
+      let crowd = localDensity(x, y) / max(P.maxCellDensity, 1);
+      if (crowd > 1 && random() < min((crowd - 1) * P.spacingDiscipline, 0.85)) break;
+    }
+
+    points.push({ x, y });
+    if (s % 4 === 0) depositDensity(x, y, max(depthWeight, 0.2) * 0.45);
+  }
+  drawMarkPath(points, cfg, hue, depthAlpha, depthWeight, lighting);
+
+  for (let i = 0; i < branches.length; i++) {
+    drawBranch(branches[i], cfg, nz, hue, depthAlpha, depthWeight);
+  }
+}
+
+// Atmospheric pre-pass: wide, faint strokes at coarse noise scale form a luminous haze
+// beneath the main field. dustRatio/accentRatio=0 bypasses vocabulary for a consistent stroke.
+function drawAtmosphereBackground() {
+  const n = 380;
+  const cfg = {
+    steps:       Math.floor(P.aSteps * 2.4),
+    stepSize:    P.aStepSize * 1.7,
+    noiseScale:  P.aNoiseScale * 0.42,
+    noiseOffset: P.aNoiseOffset,
+    angleBias:   (P.aAngleBias + P.bAngleBias) * 0.5,
+    turbulence:  (P.aTurbulence + P.bTurbulence) * 0.4,
+    hue:         (P.aHue + P.bHue) * 0.5,
+    saturation:  P.aSaturation * 0.6,
+    alpha:       max(P.aAlpha * 0.55, 3),
+    weight:      P.aWeight * 7.0,
+    dustRatio:   0,
+    accentRatio: 0,
+    growth:      0
+  };
+  for (let i = 0; i < n; i++) drawParticle(cfg, 0.5);
+}
+
+// Atmospheric post-pass: fine, bright strokes at high noise scale add crisp foreground detail.
+function drawAtmosphereForeground() {
+  const n = 160;
+  const cfg = {
+    steps:       Math.floor(P.aSteps * 0.25),
+    stepSize:    P.aStepSize * 0.8,
+    noiseScale:  P.aNoiseScale * 2.6,
+    noiseOffset: P.aNoiseOffset + 13.7,
+    angleBias:   P.aAngleBias,
+    turbulence:  P.aTurbulence * 1.15,
+    hue:         P.aHue,
+    saturation:  min(P.aSaturation * 1.8, 100),
+    alpha:       min(P.aAlpha * 1.9, 200),
+    weight:      P.aWeight * 0.38,
+    dustRatio:   0,
+    accentRatio: 0.25,
+    growth:      0
+  };
+  for (let i = 0; i < n; i++) drawParticle(cfg, 0.5);
+}
+
+function draw() {
+  if (!renderStarted) return;
+  if (done) return;
+
+  // Phase 0 — background atmosphere pre-pass (one frame, before main render begins)
+  if (renderPhase === 0) {
+    // Lock in effective particle counts for the whole render
+    _effAP = Math.floor(P.aParticles * P.detailMult);
+    _effBP = Math.floor(P.bParticles * P.detailMult);
+    resetDensityGrid();
+    resetOrgans();
+    if (P.layerPasses >= 2) drawAtmosphereBackground();
+    renderPhase = 1;
+    image(pg, 0, 0, DISPLAY_SIZE, DISPLAY_SIZE);
+    return;
+  }
+
+  // Phase 1 — main incremental render
+  const cfgA = {
+    steps: Math.floor(P.aSteps * P.detailMult), stepSize: P.aStepSize,
+    noiseScale: P.aNoiseScale, noiseOffset: P.aNoiseOffset,
+    angleBias: P.aAngleBias, turbulence: P.aTurbulence,
+    alpha: P.aAlpha, weight: P.aWeight,
+    hue: P.aHue, saturation: P.aSaturation
+  };
+  const cfgB = {
+    steps: Math.floor(P.bSteps * P.detailMult), stepSize: P.bStepSize,
+    noiseScale: P.bNoiseScale, noiseOffset: P.bNoiseOffset,
+    angleBias: P.bAngleBias, turbulence: P.bTurbulence,
+    alpha: P.bAlpha, weight: P.bWeight,
+    hue: P.bHue, saturation: P.bSaturation
+  };
+
+  for (let i = 0; i < P.batchPerFrame; i++) {
+    if (drawnA < _effAP) {
+      // Round-robin depth: cycles layers 0,1,2,0,1,2... for even distribution
+      let layerA  = P.depthLayers <= 1 ? 0 : (drawnA % P.depthLayers);
+      let depthZA = P.depthLayers <= 1 ? 0.5 : layerA / max(P.depthLayers - 1, 1);
+      drawParticle(cfgA, depthZA); drawnA++;
+    }
+    if (drawnB < _effBP) {
+      let layerB  = P.depthLayers <= 1 ? 0 : (drawnB % P.depthLayers);
+      let depthZB = P.depthLayers <= 1 ? 0.5 : layerB / max(P.depthLayers - 1, 1);
+      drawParticle(cfgB, depthZB); drawnB++;
+    }
+  }
+
+  image(pg, 0, 0, DISPLAY_SIZE, DISPLAY_SIZE);
+
+  // Progress bar (interactive mode only)
+  if (!HEADLESS) {
+    let progress = (drawnA + drawnB) / (_effAP + _effBP);
+    noStroke();
+    fill(0, 0, 25);
+    rect(0, DISPLAY_SIZE - 2, DISPLAY_SIZE * progress, 2);
+  }
+
+  // Phase 2 — foreground detail post-pass (runs in same frame main completes)
+  if (drawnA >= _effAP && drawnB >= _effBP) {
+    if (P.layerPasses >= 3) drawAtmosphereForeground();
+    done = true;
+    image(pg, 0, 0, DISPLAY_SIZE, DISPLAY_SIZE);
+    if (HEADLESS) {
+      // Expose the full-resolution offscreen canvas for the render harness
+      window.__PG_CANVAS__    = pg.elt;
+      window.__RENDER_DONE__  = true;
+      console.log('Headless render complete. seed=' + activeSeed);
+    } else {
+      console.log('Complete. Press S to save, R for a new seed, or Start Render to rerun current settings.');
+    }
+  }
+}
+
+function keyPressed() {
+  if (key === 's' || key === 'S') saveImage();
+  if (key === 'r' || key === 'R') startRender(true);
+}
+
+function saveImage() {
+  let ts = year() + nf(month(),2) + nf(day(),2) + '_' + nf(hour(),2) + nf(minute(),2) + nf(second(),2);
+  pg.save('CMNORGN_hyperobject_' + ts + '.png');
+  console.log('Saved: CMNORGN_hyperobject_' + ts + '.png');
+}
+
+function startRender(newSeed) {
+  // Use Math.random() (not p5 random) to pick a new exploration seed so
+  // we don't consume the seeded p5 random stream for non-render decisions.
+  if (newSeed) activeSeed = Math.floor(Math.random() * 99999);
+  randomSeed(activeSeed);
+  noiseSeed(activeSeed);
+  noiseDetail(P.fbmOctaves, P.fbmFalloff);
+  pg.background(0, 0, 0);
+  background(0, 0, 0);
+  drawnA = 0;
+  drawnB = 0;
+  renderPhase = 0;
+  done = false;
+  renderStarted = true;
+  loop();
+}
+</script>
+</body>
+</html>

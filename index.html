@@ -151,12 +151,23 @@ const P = {
   organSeed:     11,     // Layout salt; change to reposition organs without changing artwork seed
 
   // ── Experimental: compositional masks ──
-  maskMode:      'none', // none, void, fissure, band, cell, archipelago
+  maskMode:      'none', // none, void, fissure, band, cell, archipelago  (legacy hand-written modes)
   maskStrength:  0.0,    // 0=disabled, 1=hard compositional constraint
   maskSoftness:  0.18,   // Wider values create softer rejection near mask edges
   maskScale:     1.0,    // Pattern scale for procedural masks
   maskRotation:  0.0,    // Mask rotation in radians
   maskInvert:    false,  // Invert allowed/rejected regions
+
+  // ── Experimental: SDF masks (supersede maskMode when set) ──
+  // maskSDF: an SDF composition tree (see MASK_SDF_PRESETS for examples).
+  // null → fall back to legacy maskMode. maskSDFPreset is a GUI-only label.
+  maskSDF:       null,
+  maskSDFPreset: '— none —',
+  // maskSteer: 0 = particles die at mask boundary (default, matches legacy).
+  //            1 = particles never die; they follow the boundary tangent instead
+  //                (Hobbs Ectogenesis-style fluid wrap-around).
+  //            Requires an SDF mask; has no effect on legacy modes.
+  maskSteer:     0.0,
 
   // ── Render ──
   detailMult:    1.5,    // Multiplies particle count × step length together; 1=base, 2=rich, 3=archival
@@ -397,6 +408,91 @@ const RECIPES = {
       materialMode: 'wet', shadingStrength: 0.46, depthContrast: 0.48, edgeGlint: 0.20, shadowWash: 0.16,
       detailMult: 2.0
     }
+  },
+
+  // ── SDF mask showcase recipes ──
+  // These use the new SDF composition language. Recipes carry both the tree
+  // (maskSDF) and its GUI label (maskSDFPreset) so the dropdown stays in sync.
+  'Hexagonal Aperture': {
+    preset: 'Geological',
+    values: {
+      maskMode: 'none',
+      maskSDF: { shape: 'hexagon', r: 0.36 },
+      maskSDFPreset: 'Hexagonal Aperture',
+      maskStrength: 0.60, maskSoftness: 0.14, maskScale: 1.0, maskRotation: 0.0,
+      maskInvert: true, maskSteer: 0.0,
+      ridgeDetail: 0.55, growth: 0.10,
+      markMode: 'filament', materialMode: 'mineral',
+      detailMult: 2.0
+    }
+  },
+  'Cracked Star': {
+    preset: 'Ink & Bone',
+    values: {
+      maskMode: 'none',
+      maskSDF: {
+        op: 'subtract',
+        a: { shape: 'star', r: 0.42, n: 5, m: 3 },
+        b: { op: 'warp', strength: 0.12, freq: 4.0,
+             node: { shape: 'segment', a: [-0.42, 0.02], b: [0.42, -0.05], r: 0.008 } }
+      },
+      maskSDFPreset: 'Cracked Star',
+      maskStrength: 0.60, maskSoftness: 0.14, maskScale: 1.0, maskRotation: 0.0,
+      maskInvert: false, maskSteer: 0.35,
+      ridgeDetail: 0.65, growth: 0.15,
+      markMode: 'scratch', markScale: 0.85, markJitter: 0.55, markDropout: 0.30,
+      materialMode: 'charcoal', shadingStrength: 0.70,
+      detailMult: 1.75
+    }
+  },
+  'Twin Voids': {
+    preset: 'Cosmic',
+    values: {
+      maskMode: 'none',
+      maskSDF: {
+        op: 'smoothUnion', k: 0.08,
+        a: { op: 'translate', tx: -0.17, ty:  0.05, node: { shape: 'circle', r: 0.16 } },
+        b: { op: 'translate', tx:  0.18, ty: -0.07, node: { shape: 'circle', r: 0.13 } }
+      },
+      maskSDFPreset: 'Twin Voids',
+      maskStrength: 0.55, maskSoftness: 0.20, maskScale: 1.0,
+      maskInvert: false, maskSteer: 0.55,
+      organCount: 3, organStrength: 0.55, organRadius: 0.30,
+      markMode: 'ribbon', materialMode: 'wet',
+      detailMult: 2.0
+    }
+  },
+  'Ribboned Vesica': {
+    preset: 'Organic',
+    values: {
+      maskMode: 'none',
+      maskSDF: {
+        op: 'intersect',
+        a: { shape: 'vesica', r: 0.36, d: 0.14 },
+        b: { op: 'annular', r: 0.018,
+             node: { op: 'rotate', angle: 1.2, node: { shape: 'ellipse', a: 0.36, b: 0.10 } } }
+      },
+      maskSDFPreset: 'Ribboned Vesica',
+      maskStrength: 0.50, maskSoftness: 0.16, maskScale: 1.0, maskRotation: 0.15,
+      maskInvert: true, maskSteer: 0.45,
+      markMode: 'ribbon', markScale: 1.35,
+      materialMode: 'wet', shadingStrength: 0.50,
+      detailMult: 2.0
+    }
+  },
+  'Wrapped Boulder': {
+    preset: 'Thermal',
+    values: {
+      maskMode: 'none',
+      maskSDF: { op: 'warp', strength: 0.10, freq: 2.5,
+                 node: { shape: 'roundedBox', w: 0.26, h: 0.22, r: 0.07 } },
+      maskSDFPreset: 'Wrapped Boulder',
+      maskStrength: 0.55, maskSoftness: 0.10, maskScale: 1.0,
+      maskInvert: false, maskSteer: 1.0,
+      curlBlend: 0.75, curlEps: 3.0,
+      markMode: 'ribbon', materialMode: 'wet',
+      detailMult: 1.75
+    }
   }
 };
 
@@ -455,6 +551,340 @@ const PALETTES = {
   'Aurora': {
     aHue: 302, aSaturation: 55, aAlpha:  8,
     bHue: 148, bSaturation: 58, bAlpha:  6
+  }
+};
+
+// ── SDF library ───────────────────────────────────────────────────────────────
+// 2D signed-distance functions in canvas-normalised units (canvas centred at 0,
+// half-canvas ≈ 0.5). Negative = inside, positive = outside, zero = boundary.
+// Ported / adapted from Inigo Quilez's 2D SDF catalogue.
+//
+// The composition language is a small JSON tree:
+//   Shape leaf: { shape: 'circle', r: 0.3, ...params }
+//   Op node:    { op: 'union', a: <node>, b: <node> }
+//   Transform:  { op: 'translate', tx, ty, node: <node> }
+//   Warp:       { op: 'warp', strength: 0.1, node: <node> } — perturbs input by warpedNoise
+// See MASK_SDF_PRESETS for worked examples.
+
+const SDF_SHAPES = {
+  circle(px, py, n) {
+    const r = n.r != null ? n.r : 0.25;
+    return Math.sqrt(px * px + py * py) - r;
+  },
+  box(px, py, n) {
+    const w = (n.w != null ? n.w : 0.25);
+    const h = (n.h != null ? n.h : 0.25);
+    const dx = Math.abs(px) - w;
+    const dy = Math.abs(py) - h;
+    const outside = Math.sqrt(Math.max(dx, 0) ** 2 + Math.max(dy, 0) ** 2);
+    const inside = Math.min(Math.max(dx, dy), 0);
+    return outside + inside;
+  },
+  roundedBox(px, py, n) {
+    const w = (n.w != null ? n.w : 0.25);
+    const h = (n.h != null ? n.h : 0.25);
+    const r = (n.r != null ? n.r : 0.05);
+    return SDF_SHAPES.box(px, py, { w: Math.max(w - r, 0.0001), h: Math.max(h - r, 0.0001) }) - r;
+  },
+  segment(px, py, n) {
+    const ax = n.a ? n.a[0] : -0.2, ay = n.a ? n.a[1] : 0;
+    const bx = n.b ? n.b[0] :  0.2, by = n.b ? n.b[1] : 0;
+    const r  = (n.r != null ? n.r : 0.02);
+    const pax = px - ax, pay = py - ay;
+    const bax = bx - ax, bay = by - ay;
+    const denom = bax * bax + bay * bay;
+    const t = denom > 1e-12 ? Math.max(0, Math.min(1, (pax * bax + pay * bay) / denom)) : 0;
+    const dx = pax - bax * t, dy = pay - bay * t;
+    return Math.sqrt(dx * dx + dy * dy) - r;
+  },
+  triangle(px, py, n) {
+    // Equilateral triangle, "point up" (apex at +y), radius r to vertex.
+    const r = (n.r != null ? n.r : 0.3);
+    const k = Math.sqrt(3);
+    let x = Math.abs(px) - r;
+    let y = py + r / k;
+    if (x + k * y > 0) {
+      const nx = (x - k * y) * 0.5;
+      const ny = (-k * x - y) * 0.5;
+      x = nx; y = ny;
+    }
+    x -= Math.max(-2 * r, Math.min(0, x));
+    return -Math.sqrt(x * x + y * y) * Math.sign(y);
+  },
+  hexagon(px, py, n) {
+    const r = (n.r != null ? n.r : 0.3);
+    const k0 = -0.8660254, k1 = 0.5, k2 = 0.5773503;
+    let x = Math.abs(px), y = Math.abs(py);
+    const t = 2 * Math.min(k0 * x + k1 * y, 0);
+    x -= t * k0; y -= t * k1;
+    const cx = x - Math.max(-k2 * r, Math.min(k2 * r, x));
+    const cy = y - r;
+    return Math.sqrt(cx * cx + cy * cy) * Math.sign(cy);
+  },
+  pentagon(px, py, n) {
+    const r = (n.r != null ? n.r : 0.3);
+    const k0 = 0.809017, k1 = 0.5877853, k2 = 0.7265425;
+    let x = Math.abs(px), y = py;
+    let t1 = 2 * Math.min(-k0 * x + k1 * y, 0);
+    x -= t1 * -k0; y -= t1 * k1;
+    let t2 = 2 * Math.min(k0 * x + k1 * y, 0);
+    x -= t2 * k0; y -= t2 * k1;
+    x -= Math.max(-k2 * r, Math.min(k2 * r, x));
+    y -= r;
+    return Math.sqrt(x * x + y * y) * Math.sign(y);
+  },
+  star(px, py, n) {
+    // n-pointed star. `n.n` = point count (>=3), `n.m` in [2, n-1] controls spikiness.
+    const r = (n.r != null ? n.r : 0.3);
+    const N = Math.max(3, Math.floor(n.n != null ? n.n : 5));
+    const M = Math.max(2, Math.min(N - 1, (n.m != null ? n.m : Math.floor(N * 0.6))));
+    const an = Math.PI / N;
+    const en = Math.PI / M;
+    const acsX = Math.cos(an), acsY = Math.sin(an);
+    const ecsX = Math.cos(en), ecsY = Math.sin(en);
+    let a = Math.atan2(px, py);
+    a = ((a % (2 * an)) + 2 * an) % (2 * an) - an;
+    const len = Math.sqrt(px * px + py * py);
+    let x = len * Math.cos(a);
+    let y = len * Math.abs(Math.sin(a));
+    x -= r * acsX; y -= r * acsY;
+    const clampMax = ecsY > 1e-6 ? r * acsY / ecsY : 0;
+    const tt = Math.max(0, Math.min(clampMax, -(x * ecsX + y * ecsY)));
+    x += ecsX * tt; y += ecsY * tt;
+    return Math.sqrt(x * x + y * y) * Math.sign(x);
+  },
+  ring(px, py, n) {
+    // Ring (annulus): radius r, band width w.
+    const r = (n.r != null ? n.r : 0.3);
+    const w = (n.w != null ? n.w : 0.04);
+    return Math.abs(Math.sqrt(px * px + py * py) - r) - w;
+  },
+  vesica(px, py, n) {
+    // Two overlapping circles' intersection (mandorla). r = circle radius, d = half-separation.
+    const r = (n.r != null ? n.r : 0.3);
+    const d = Math.min(r - 0.001, (n.d != null ? n.d : 0.12));
+    const b = Math.sqrt(Math.max(r * r - d * d, 0));
+    const x = Math.abs(px), y = Math.abs(py);
+    if ((y - b) * d > x * b) {
+      return Math.sqrt(x * x + (y - b) * (y - b)) * Math.sign(d);
+    }
+    return Math.sqrt((x + d) * (x + d) + y * y) - r;
+  },
+  ellipse(px, py, n) {
+    // Approximate ellipse SDF via Quilez iterative method; good enough for masking.
+    let ax = Math.abs(n.a != null ? n.a : 0.3);
+    let by = Math.abs(n.b != null ? n.b : 0.2);
+    let x = Math.abs(px), y = Math.abs(py);
+    if (x > y) { const t = x; x = y; y = t; const t2 = ax; ax = by; by = t2; }
+    const l = by * by - ax * ax;
+    if (Math.abs(l) < 1e-8) return Math.sqrt(x * x + y * y) - ax;
+    const m = ax * x / l;
+    const nY = by * y / l;
+    const m2 = m * m, n2 = nY * nY;
+    const c = (m2 + n2 - 1) / 3;
+    const c3 = c * c * c;
+    const q = c3 + m2 * n2 * 2;
+    const d = c3 + m2 * n2;
+    const g = m + m * n2;
+    let co;
+    if (d < 0) {
+      const h = Math.acos(q / c3) / 3;
+      const s = Math.cos(h);
+      const t = Math.sin(h) * Math.sqrt(3);
+      const rx = Math.sqrt(-c * (s + t + 2) + m2);
+      const ry = Math.sqrt(-c * (s - t + 2) + m2);
+      co = (ry + Math.sign(l) * rx + Math.abs(g) / (rx * ry) - m) / 2;
+    } else {
+      const h = 2 * m * nY * Math.sqrt(Math.max(d, 0));
+      const s = Math.sign(q + h) * Math.pow(Math.abs(q + h), 1 / 3);
+      const u = Math.sign(q - h) * Math.pow(Math.abs(q - h), 1 / 3);
+      const rx = -s - u - c * 4 + 2 * m2;
+      const ry = (s - u) * Math.sqrt(3);
+      const rm = Math.sqrt(rx * rx + ry * ry);
+      co = (ry / Math.sqrt(rm - rx) + 2 * g / rm - m) / 2;
+    }
+    const rx2 = ax * co;
+    const ry2 = by * Math.sqrt(Math.max(1 - co * co, 0));
+    return Math.sqrt((rx2 - x) * (rx2 - x) + (ry2 - y) * (ry2 - y)) * Math.sign(y - ry2);
+  },
+  moon(px, py, n) {
+    // Crescent: outer radius ra, inner radius rb offset by d along y.
+    const ra = (n.ra != null ? n.ra : 0.3);
+    const rb = (n.rb != null ? n.rb : 0.26);
+    const d  = (n.d  != null ? n.d  : 0.18);
+    const y = Math.abs(py);
+    const a = (ra * ra - rb * rb + d * d) / (2 * d);
+    const b = Math.sqrt(Math.max(ra * ra - a * a, 0));
+    if (d * (px * b - y * a) > d * d * Math.max(b - y, 0)) {
+      return Math.sqrt((px - a) * (px - a) + (y - b) * (y - b));
+    }
+    return Math.max(Math.sqrt(px * px + y * y) - ra,
+                   -(Math.sqrt((px - d) * (px - d) + y * y) - rb));
+  },
+  cross(px, py, n) {
+    // Plus sign. b = [half-width along long axis, half-thickness], r = corner round.
+    const bx = n.b ? n.b[0] : 0.28;
+    const by = n.b ? n.b[1] : 0.08;
+    const r  = (n.r != null ? n.r : 0);
+    let x = Math.abs(px), y = Math.abs(py);
+    if (y > x) { const t = x; x = y; y = t; }
+    const qx = x - bx, qy = y - by;
+    const kMax = Math.max(qx, qy);
+    const wx = kMax > 0 ? qx : bx - x;
+    const wy = kMax > 0 ? qy : y;
+    const w0 = Math.max(wx, 0), w1 = Math.max(wy, 0);
+    return Math.sign(kMax) * Math.sqrt(w0 * w0 + w1 * w1) - r;
+  }
+};
+
+// Polynomial smooth-min (Quilez). k = smoothing radius; larger = smoother blend.
+function _smin(a, b, k) {
+  if (k <= 0) return Math.min(a, b);
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+}
+
+// Evaluate an SDF composition tree at (px, py) in canvas-normalised space.
+// Returns signed distance. Missing / malformed nodes fall back to a distant
+// positive value so they read as "outside" and don't crash the render.
+function evalSDF(px, py, node) {
+  if (!node) return 1e6;
+  if (node.shape) {
+    const fn = SDF_SHAPES[node.shape];
+    return fn ? fn(px, py, node) : 1e6;
+  }
+  const op = node.op;
+  if (!op) return 1e6;
+  switch (op) {
+    case 'union':          return Math.min(evalSDF(px, py, node.a), evalSDF(px, py, node.b));
+    case 'intersect':      return Math.max(evalSDF(px, py, node.a), evalSDF(px, py, node.b));
+    case 'subtract':       return Math.max(evalSDF(px, py, node.a), -evalSDF(px, py, node.b));
+    case 'smoothUnion':    return _smin(evalSDF(px, py, node.a), evalSDF(px, py, node.b), node.k || 0.05);
+    case 'smoothIntersect': {
+      const a = evalSDF(px, py, node.a), b = evalSDF(px, py, node.b);
+      return -_smin(-a, -b, node.k || 0.05);
+    }
+    case 'smoothSubtract': {
+      const a = evalSDF(px, py, node.a), b = evalSDF(px, py, node.b);
+      return -_smin(-a, b, node.k || 0.05);
+    }
+    case 'round':          return evalSDF(px, py, node.node) - (node.r || 0);
+    case 'annular':        return Math.abs(evalSDF(px, py, node.node)) - (node.r || 0);
+    case 'translate':      return evalSDF(px - (node.tx || 0), py - (node.ty || 0), node.node);
+    case 'rotate': {
+      const a = node.angle || 0;
+      const c = Math.cos(-a), s = Math.sin(-a);
+      return evalSDF(px * c - py * s, px * s + py * c, node.node);
+    }
+    case 'scale': {
+      const s = node.s || 1;
+      if (s === 0) return 1e6;
+      return evalSDF(px / s, py / s, node.node) * Math.abs(s);
+    }
+    case 'warp': {
+      // Perturb input coordinates by the sketch's warpedNoise field before
+      // evaluating the child. Cave-like dissolved edges; deterministic under seed.
+      const strength = node.strength != null ? node.strength : 0.1;
+      const freq = node.freq != null ? node.freq : 3.0;
+      const wx = warpedNoise(px * freq + 4.1, py * freq + 1.7, 0.0) - 0.5;
+      const wy = warpedNoise(px * freq + 8.3, py * freq + 6.2, 0.0) - 0.5;
+      return evalSDF(px + wx * strength, py + wy * strength, node.node);
+    }
+    default: return 1e6;
+  }
+}
+
+// Gradient of an SDF tree at canvas pixel (x, y) — expressed in canvas pixels.
+// Used by fieldAngle for mask-tangent steering (Hobbs Ectogenesis move).
+function sdfGradient(x, y) {
+  if (!P.maskSDF) return [0, 0];
+  const px = (x / CANVAS_SIZE - 0.5);
+  const py = (y / CANVAS_SIZE - 0.5);
+  const c = Math.cos(P.maskRotation), s = Math.sin(P.maskRotation);
+  const rx = (px * c - py * s) * P.maskScale;
+  const ry = (px * s + py * c) * P.maskScale;
+  const eps = 0.002;
+  const dxp = evalSDF(rx + eps, ry, P.maskSDF);
+  const dxm = evalSDF(rx - eps, ry, P.maskSDF);
+  const dyp = evalSDF(rx, ry + eps, P.maskSDF);
+  const dym = evalSDF(rx, ry - eps, P.maskSDF);
+  let gx = (dxp - dxm) / (2 * eps);
+  let gy = (dyp - dym) / (2 * eps);
+  // Undo the maskRotation → gradient in canvas coord frame.
+  const grx = gx * c + gy * s;
+  const gry = -gx * s + gy * c;
+  return [grx, gry];
+}
+
+// SDF path for maskScore. Inside the shape (d<0) is rejected; outside is allowed.
+// Flip via maskInvert. Softness controls the transition band width around the boundary.
+function sdfMaskScore(x, y) {
+  const px = (x / CANVAS_SIZE - 0.5);
+  const py = (y / CANVAS_SIZE - 0.5);
+  const c = Math.cos(P.maskRotation), s = Math.sin(P.maskRotation);
+  const rx = (px * c - py * s) * P.maskScale;
+  const ry = (px * s + py * c) * P.maskScale;
+  const d = evalSDF(rx, ry, P.maskSDF);
+  const softness = Math.max(P.maskSoftness, 0.001);
+  let score = smoothstep(0, softness, d);
+  if (P.maskInvert) score = 1 - score;
+  return Math.max(0, Math.min(1, lerp(1, score, P.maskStrength)));
+}
+
+// ── Mask SDF presets ──────────────────────────────────────────────────────────
+// Named composition trees for the GUI dropdown and for recipes. Kept
+// small and expressive; combine primitives + operators to demonstrate the
+// full language. Deep-cloned on selection so mutation doesn't corrupt them.
+const MASK_SDF_PRESETS = {
+  'Hexagonal Aperture': {
+    shape: 'hexagon', r: 0.36
+  },
+  'Cracked Star': {
+    op: 'subtract',
+    a: { shape: 'star', r: 0.42, n: 5, m: 3 },
+    b: {
+      op: 'warp', strength: 0.12, freq: 4.0,
+      node: { shape: 'segment', a: [-0.42, 0.02], b: [0.42, -0.05], r: 0.008 }
+    }
+  },
+  'Twin Voids': {
+    op: 'smoothUnion', k: 0.08,
+    a: { op: 'translate', tx: -0.17, ty:  0.05, node: { shape: 'circle', r: 0.16 } },
+    b: { op: 'translate', tx:  0.18, ty: -0.07, node: { shape: 'circle', r: 0.13 } }
+  },
+  'Ribboned Vesica': {
+    op: 'intersect',
+    a: { shape: 'vesica', r: 0.36, d: 0.14 },
+    b: {
+      op: 'annular', r: 0.018,
+      node: { op: 'rotate', angle: 1.2, node: { shape: 'ellipse', a: 0.36, b: 0.10 } }
+    }
+  },
+  'Wrapped Boulder': {
+    op: 'warp', strength: 0.10, freq: 2.5,
+    node: { shape: 'roundedBox', w: 0.26, h: 0.22, r: 0.07 }
+  },
+  'Cellular Ring': {
+    op: 'subtract',
+    a: { shape: 'ring', r: 0.30, w: 0.09 },
+    b: { op: 'warp', strength: 0.05, freq: 6.0, node: { shape: 'circle', r: 0.04 } }
+  },
+  'Cross Aperture': {
+    shape: 'cross', b: [0.36, 0.08], r: 0.015
+  },
+  'Fractured Moon': {
+    op: 'subtract',
+    a: { shape: 'moon', ra: 0.36, rb: 0.30, d: 0.14 },
+    b: { op: 'warp', strength: 0.10, freq: 3.5, node: { shape: 'segment', a: [-0.3, -0.1], b: [0.3, 0.15], r: 0.006 } }
+  },
+  'Triad Bloom': {
+    op: 'smoothUnion', k: 0.10,
+    a: { op: 'translate', ty: -0.14, node: { shape: 'triangle', r: 0.22 } },
+    b: {
+      op: 'smoothUnion', k: 0.10,
+      a: { op: 'translate', tx: -0.16, ty: 0.10, node: { op: 'rotate', angle: 2.09, node: { shape: 'triangle', r: 0.20 } } },
+      b: { op: 'translate', tx:  0.16, ty: 0.10, node: { op: 'rotate', angle: -2.09, node: { shape: 'triangle', r: 0.20 } } }
+    }
   }
 };
 
@@ -554,12 +984,14 @@ const TOOLTIPS = {
   organSeed: 'Layout salt. Change to reposition organs without changing the artwork seed.',
 
   // Masks
-  maskMode: 'Composition mask: void (central hole), fissure (vertical seam), band (horizontal), cell (ring), archipelago (islands).',
-  maskStrength: '0 = disabled; 1 = hard compositional constraint.',
+  maskMode: 'Legacy hand-written mask (used when no SDF is picked): void, fissure, band, cell, archipelago.',
+  maskStrength: '0 = disabled; 1 = hard compositional constraint. Applies to both legacy and SDF masks.',
   maskSoftness: 'Higher values = softer, more atmospheric mask edges.',
-  maskScale: 'Pattern scale for procedural masks.',
-  maskRotation: 'Mask rotation in radians.',
+  maskScale: 'Pattern / SDF scale. 1 = default; smaller = shape zooms in; larger = shape shrinks.',
+  maskRotation: 'Mask rotation in radians (applied to legacy and SDF masks).',
   maskInvert: 'Flip allowed and rejected regions.',
+  maskSDFPreset: 'Pick a named SDF composition. Overrides the legacy Mask mode. — none — falls back to legacy.',
+  maskSteer: 'How strongly particles follow the SDF boundary instead of dying at it. 0 = die (default); 1 = wrap around (Hobbs Ectogenesis). Requires an SDF preset.',
 
   // Render
   detailMult: 'Multiplies particle count × step length together. 1 = base, 2 = rich, 3 = archival (slow).',
@@ -745,12 +1177,29 @@ function buildGUI() {
   fX.add(P, 'organRadius',   0.05, 0.6, 0.01).name('Organ radius');
   fX.add(P, 'organSpin',       -2,   2, 0.05).name('Organ spin');
   fX.add(P, 'organSeed',        0, 999,    1).name('Organ seed');
-  fX.add(P, 'maskMode', ['none', 'void', 'fissure', 'band', 'cell', 'archipelago']).name('Mask mode');
+  fX.add(P, 'maskMode', ['none', 'void', 'fissure', 'band', 'cell', 'archipelago']).name('Mask mode (legacy)');
   fX.add(P, 'maskStrength',    0, 1.0, 0.05).name('Mask strength');
   fX.add(P, 'maskSoftness', 0.02, 0.5, 0.01).name('Mask softness');
   fX.add(P, 'maskScale',     0.4, 2.5, 0.05).name('Mask scale');
   fX.add(P, 'maskRotation', -PI,  PI, 0.01).name('Mask rotation');
   fX.add(P, 'maskInvert').name('Mask invert');
+
+  // ── SDF mask composition (supersedes the legacy maskMode when set) ──
+  const fSDF = gui.addFolder('★  Mask (SDF)');
+  const _sdfNames = ['— none —'].concat(Object.keys(MASK_SDF_PRESETS));
+  fSDF.add(P, 'maskSDFPreset', _sdfNames).name('SDF preset').onChange(v => {
+    if (v === '— none —') {
+      P.maskSDF = null;
+    } else if (MASK_SDF_PRESETS[v]) {
+      // Deep-clone so slider tweaks / mutation don't corrupt the shared preset.
+      P.maskSDF = JSON.parse(JSON.stringify(MASK_SDF_PRESETS[v]));
+    }
+    clearRenderSurface();
+  });
+  fSDF.add(P, 'maskSteer', 0, 1, 0.05).name('Mask steer');
+  fSDF.add({
+    log: () => console.log('maskSDF =', JSON.stringify(P.maskSDF, null, 2))
+  }, 'log').name('▢  Log SDF as JSON');
 
   gui.add(P, 'detailMult',   0.5,  4.0, 0.5).name('Detail mult');
   gui.add(P, 'batchPerFrame', 5, 200, 5).name('Draw speed');
@@ -782,6 +1231,11 @@ function applyTooltips() {
 function applyPreset(name) {
   if (!PRESETS[name]) return;
   P.preset = name;
+  // Reset SDF state before applying — presets that don't carry an SDF should
+  // fall back to their legacy maskMode, not inherit whatever was previously set.
+  P.maskSDF = null;
+  P.maskSDFPreset = '— none —';
+  P.maskSteer = 0.0;
   Object.assign(P, PRESETS[name]);
   refreshGUI();
   clearRenderSurface();
@@ -791,6 +1245,10 @@ function applyRecipe(name) {
   const recipe = RECIPES[name];
   if (!recipe || !PRESETS[recipe.preset]) return;
   P.preset = recipe.preset;
+  // Reset SDF state before applying (same rationale as applyPreset).
+  P.maskSDF = null;
+  P.maskSDFPreset = '— none —';
+  P.maskSteer = 0.0;
   Object.assign(P, PRESETS[recipe.preset], recipe.values);
   refreshGUI();
   clearRenderSurface();
@@ -865,6 +1323,15 @@ function mutateCurrent() {
     nudgeParam('maskScale', 0.28, 0.4, 2.5, amount);
     nudgeParam('maskRotation', 0.35, -Math.PI, Math.PI, amount);
     maybePickMode('maskMode', ['none', 'void', 'fissure', 'band', 'cell', 'archipelago'], amount * 0.8);
+    // Only re-pick an SDF when one is already in use — mutation shouldn't
+    // spawn masking out of nothing, but should explore neighbouring shapes.
+    if (P.maskSDF && random() < 0.15 * amount) {
+      const _names = Object.keys(MASK_SDF_PRESETS);
+      const _pick = _names[Math.floor(random(_names.length))];
+      P.maskSDF = JSON.parse(JSON.stringify(MASK_SDF_PRESETS[_pick]));
+      P.maskSDFPreset = _pick;
+    }
+    nudgeParam('maskSteer', 0.22, 0, 1, amount);
   }
 
   if (affects('color')) {
@@ -973,6 +1440,38 @@ function fieldAngle(x, y, nz, cfg) {
     const vdist = sqrt(vx * vx + vy * vy);
     angle += P.vortexStrength / (vdist / P.vortexFalloff + 1.0);
   }
+  // Mask steering: near an SDF boundary, blend the flow angle toward the mask
+  // tangent. Weight = maskSteer × proximity(1 at boundary, 0 outside softness band).
+  // Falls through cleanly when no SDF is set or maskSteer is 0.
+  if (P.maskSDF && P.maskSteer > 0 && P.maskStrength > 0) {
+    const spx = (x / CANVAS_SIZE - 0.5);
+    const spy = (y / CANVAS_SIZE - 0.5);
+    const sc = cos(P.maskRotation), ss = sin(P.maskRotation);
+    const srx = (spx * sc - spy * ss) * P.maskScale;
+    const sry = (spx * ss + spy * sc) * P.maskScale;
+    const sd = evalSDF(srx, sry, P.maskSDF);
+    const soft = Math.max(P.maskSoftness, 0.001);
+    const prox = 1 - Math.min(Math.abs(sd) / soft, 1);
+    if (prox > 0) {
+      const g = sdfGradient(x, y);
+      const glen = Math.sqrt(g[0] * g[0] + g[1] * g[1]);
+      if (glen > 1e-6) {
+        const nx = g[0] / glen, ny = g[1] / glen;
+        const cx0 = Math.cos(angle), cy0 = Math.sin(angle);
+        // Two tangents perpendicular to the gradient; pick the one closer to the
+        // current flow direction so steering is a nudge, not a reversal.
+        const t1x = -ny, t1y = nx;
+        const dot1 = t1x * cx0 + t1y * cy0;
+        const tx = dot1 >= 0 ? t1x : -t1x;
+        const ty = dot1 >= 0 ? t1y : -t1y;
+        const tangentAngle = Math.atan2(ty, tx);
+        let diff = tangentAngle - angle;
+        if (diff >  Math.PI) diff -= 2 * Math.PI;
+        if (diff < -Math.PI) diff += 2 * Math.PI;
+        angle += diff * P.maskSteer * prox;
+      }
+    }
+  }
   return angle;
 }
 
@@ -1047,8 +1546,16 @@ function depositDensity(x, y, amount) {
   densityGrid[densityIndex(x, y)] += amount;
 }
 
+// Dispatcher: SDF path when a tree is present; legacy hand-written modes otherwise.
+// Both paths respect maskStrength (0 disables all masking, returns full acceptance).
 function maskScore(x, y) {
-  if (P.maskMode === 'none' || P.maskStrength <= 0) return 1;
+  if (P.maskStrength <= 0) return 1;
+  if (P.maskSDF) return sdfMaskScore(x, y);
+  return legacyMaskScore(x, y);
+}
+
+function legacyMaskScore(x, y) {
+  if (P.maskMode === 'none') return 1;
   const cx = x / CANVAS_SIZE - 0.5;
   const cy = y / CANVAS_SIZE - 0.5;
   const c = cos(P.maskRotation);
@@ -1272,7 +1779,13 @@ function drawParticle(cfg, depthZ) {
     if (x < -CANVAS_SIZE * 0.1 || x > CANVAS_SIZE * 1.1 ||
         y < -CANVAS_SIZE * 0.1 || y > CANVAS_SIZE * 1.1) break;
 
-    if (P.maskStrength > 0 && s > 12 && random() > maskScore(x, y)) break;
+    if (P.maskStrength > 0 && s > 12) {
+      // Boundary-kill probability is softened when SDF steering is active — the
+      // steer term should carry the particle around the shape, not into it.
+      const score = maskScore(x, y);
+      const survival = P.maskSDF ? lerp(score, 1, P.maskSteer) : score;
+      if (random() > survival) break;
+    }
 
     if (P.stopOnCrowd && P.spacingDiscipline > 0 && s > 18) {
       let crowd = localDensity(x, y) / max(P.maxCellDensity, 1);

@@ -210,7 +210,7 @@ topic branches so `main` remains renderable and reproducible at all times.
 |--------|-------|
 | `feat/sdf-masks` | §6 — SDF library, operators, composition tree, GUI, back-compat. **(shipped)** |
 | `feat/noise-families` | G2 — per-field turbulence / ridged / multifractal modes. **(shipped)** |
-| `feat/hobbs-touches` | G3 + G4 — angle quantize + Poisson-disc starts. |
+| `feat/hobbs-touches` | G3 + G4 — angle quantize + Poisson-disc starts. **(shipped)** |
 | `feat/mask-steer` | G6 — SDF gradient + tangent-follow (depends on `feat/sdf-masks`). |
 | `feat/ribbon-bands` | G7 — neighbour-interpolated filled bands. |
 | `spike/3d-displaced-surface` | Path A — new `index-3d.html`, WEBGL sphere/torus displaced by 3D fBm. |
@@ -241,9 +241,12 @@ topic branches so `main` remains renderable and reproducible at all times.
   response use contrasting noise characters. Applied only inside `fieldAngle` —
   `ridgeAmount` and `materialLighting` stay on canonical smooth noise so ridge
   detection and lighting remain stable across family switches.
-- Poisson-disc (G4) needs a seeded RNG path — Bridson's algorithm uses
-  `random()` heavily. Route through p5's seeded `random()` and it stays
-  reproducible; verify.
+- ~~Poisson-disc (G4) needs a seeded RNG path~~ — **Resolved.** Bridson's
+  algorithm routed through p5's seeded `random()` inside `buildPoissonPool()`.
+  Pool is built at the top of `setup()` (headless entry) and `startRender()`
+  (interactive), cached per `activeSeed + poissonRadius`, and only built when
+  `startDistribution === 'poisson'` — uniform mode never touches random() here,
+  preserving byte-identical output.
 - Batch harness camera scripting for 3D (Path A/B/C): probably a small
   `--camera=preset` flag on `batch-render.js` that maps to fixed camera
   positions. Design once the first 3D branch lands.

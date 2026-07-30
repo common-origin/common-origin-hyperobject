@@ -59,6 +59,7 @@ const P = {
   aAngleBias:    0.35,   // Base direction (radians; 0=right, PI/2=down)
   aTurbulence:   2.8,    // Noise multiplier — higher = more curl
   aNoiseFamily:  'smooth', // smooth (Perlin), turbulent (|n−0.5|), ridged (1−|·|²), multifractal (product of octaves)
+  aAngleQuantize: 0,      // 0 = off; N ≥ 2 snaps field-A angle to π/N increments (Hobbs' rocky sculpted look)
   aAlpha:        12,     // Stroke opacity (0–255); low = ghostly build-up
   aWeight:       0.6,    // Stroke thickness
   aHue:          0,      // Base hue (0–360; only visible when saturation > 0)
@@ -73,12 +74,15 @@ const P = {
   bAngleBias:   -0.55,   // Opposing lean creates tension with A
   bTurbulence:   3.4,
   bNoiseFamily:  'smooth', // Independent noise character for the response field — pair contrasting families for maximum tension
+  bAngleQuantize: 0,      // 0 = off; N ≥ 2 snaps field-B angle to π/N (pair with A off for call/response contrast)
   bAlpha:        9,
   bWeight:       0.55,
   bHue:          200,
   bSaturation:   0,
 
   // ── Composition ──
+  startDistribution: 'uniform', // uniform (default, current behaviour) | poisson (Bridson-sampled, evenly-spaced-organic)
+  poissonRadius: 0.020,   // Min distance between poisson start points as fraction of canvas (0.020 = 60px @ 3000). Smaller = denser.
   focalX:        0.45,   // Density centre X (0=left, 1=right)
   focalY:        0.52,   // Density centre Y (0=top, 1=bottom)
   focalSpread:   0.72,   // Falloff radius; lower = tighter cluster
@@ -524,6 +528,37 @@ const RECIPES = {
       materialMode: 'matte', shadingStrength: 0.36,
       detailMult: 2.25
     }
+  },
+
+  // ── Hobbs touches showcase (G3 + G4) ──
+  // Faceted Cliff shows the angle-quantize "rocky sculpted forms" behaviour;
+  // Constellation shows Poisson-disc starts producing evenly-spaced-organic
+  // seed points that read as scattered stars rather than uniform-random noise.
+  'Faceted Cliff': {
+    preset: 'Geological',
+    values: {
+      aAngleQuantize: 6, bAngleQuantize: 8,
+      aTurbulence: 2.6, bTurbulence: 3.0,
+      curlBlend: 0.55, curlEps: 2.2,
+      ridgeDetail: 0.5, ridgeScale: 5.0,
+      markMode: 'scratch', markScale: 1.05, markJitter: 0.30, markDropout: 0.20,
+      materialMode: 'mineral', shadingStrength: 0.65, depthContrast: 0.55, edgeGlint: 0.30, shadowWash: 0.28,
+      detailMult: 2.0
+    }
+  },
+  'Constellation': {
+    preset: 'Plasma',
+    values: {
+      startDistribution: 'poisson', poissonRadius: 0.028,
+      aNoiseFamily: 'ridged', bNoiseFamily: 'smooth',
+      aSteps: 220, bSteps: 260,
+      aTurbulence: 1.2, bTurbulence: 1.4,
+      spacingDiscipline: 0.15,
+      focalSpread: 1.6,
+      markMode: 'filament', markScale: 0.75, markDropout: 0.10,
+      materialMode: 'wet', shadingStrength: 0.28, edgeGlint: 0.42,
+      detailMult: 1.4
+    }
   }
 };
 
@@ -933,6 +968,7 @@ const TOOLTIPS = {
   aAngleBias: 'Base flow direction for field A (radians). 0 = rightward, PI/2 = downward.',
   aTurbulence: 'How strongly noise deviates field A from its angle bias. Higher = more curl.',
   aNoiseFamily: 'Noise character for field A: smooth (Perlin, default), turbulent (folded cusps), ridged (sharp veins), multifractal (non-uniform detail).',
+  aAngleQuantize: 'Snap field-A angle to π/N increments. 0 = smooth (default). 4–8 gives Hobbs’ faceted rocky look; 12+ approaches smooth again.',
   aAlpha: 'Stroke opacity for field A. Low (5) = ghostly build-up; high (30) = solid marks.',
   aWeight: 'Stroke thickness for field A.',
   aHue: 'Base colour for field A (0–360). Only visible when saturation > 0.',
@@ -945,6 +981,7 @@ const TOOLTIPS = {
   bAngleBias: 'Base flow direction for field B. Set opposite to A for tension.',
   bTurbulence: 'How strongly noise deviates field B from its angle bias.',
   bNoiseFamily: 'Noise character for field B. Pair a contrasting family with field A for tension — e.g. smooth call, ridged response.',
+  bAngleQuantize: 'Snap field-B angle. Pair with A off (or a different quantize) so the two fields carry different geometric characters.',
   bAlpha: 'Stroke opacity for field B.',
   bWeight: 'Stroke thickness for field B.',
   bHue: 'Base colour for field B.',
@@ -954,6 +991,8 @@ const TOOLTIPS = {
   focalX: 'Horizontal centre of density (0 = left edge, 1 = right edge).',
   focalY: 'Vertical centre of density (0 = top, 1 = bottom).',
   focalSpread: 'Falloff radius. Low = tight cluster; high = evenly spread.',
+  startDistribution: 'Where each particle starts. uniform = random (default); poisson = Bridson-sampled evenly-spaced-organic points, addresses Hobbs’ clustering critique.',
+  poissonRadius: 'Minimum distance between Poisson start points, as a fraction of canvas. Smaller = denser pool. Only used when startDistribution = poisson.',
 
   // Vortex
   vortexX: 'Horizontal position of the vortex attractor.',
@@ -1096,6 +1135,9 @@ function setup() {
   randomSeed(activeSeed);
   noiseSeed(activeSeed);
   noiseDetail(P.fbmOctaves, P.fbmFalloff);
+  // Poisson pool for the first render (headless bypasses startRender()).
+  // No-op when startDistribution is 'uniform' \u2192 byte-identical default path.
+  ensurePoissonPool();
 }
 
 function buildGUI() {
@@ -1140,6 +1182,7 @@ function buildGUI() {
   fA.add(P, 'aAngleBias',  -Math.PI, Math.PI, 0.01).name('Angle bias');
   fA.add(P, 'aTurbulence',   0.1,    8.0,  0.05  ).name('Turbulence');
   fA.add(P, 'aNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal']).name('Noise family');
+  fA.add(P, 'aAngleQuantize', 0, 16, 1).name('Angle quantize');
   fA.add(P, 'aAlpha',          1,     80,    1   ).name('Opacity');
   fA.add(P, 'aWeight',       0.1,    3.0,  0.05  ).name('Weight');
   fA.add(P, 'aHue',            0,    360,    1   ).name('Hue');
@@ -1154,6 +1197,7 @@ function buildGUI() {
   fB.add(P, 'bAngleBias',  -Math.PI, Math.PI, 0.01).name('Angle bias');
   fB.add(P, 'bTurbulence',   0.1,    8.0,  0.05  ).name('Turbulence');
   fB.add(P, 'bNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal']).name('Noise family');
+  fB.add(P, 'bAngleQuantize', 0, 16, 1).name('Angle quantize');
   fB.add(P, 'bAlpha',          1,     80,    1   ).name('Opacity');
   fB.add(P, 'bWeight',       0.1,    3.0,  0.05  ).name('Weight');
   fB.add(P, 'bHue',            0,    360,    1   ).name('Hue');
@@ -1163,6 +1207,8 @@ function buildGUI() {
   fC.add(P, 'focalX',      0,    1, 0.01).name('Focal X');
   fC.add(P, 'focalY',      0,    1, 0.01).name('Focal Y');
   fC.add(P, 'focalSpread', 0.05, 2, 0.01).name('Focal spread');
+  fC.add(P, 'startDistribution', ['uniform', 'poisson']).name('Start distribution');
+  fC.add(P, 'poissonRadius', 0.005, 0.08, 0.001).name('Poisson radius');
 
   const fV = gui.addFolder('Vortex');
   fV.add(P, 'vortexX',        0,  1, 0.01).name('X');
@@ -1337,6 +1383,10 @@ function mutateCurrent() {
     // Noise family is a strong stylistic swap — apply sparingly, per field.
     maybePickMode('aNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal'], amount * 0.6);
     maybePickMode('bNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal'], amount * 0.6);
+    // Angle quantize — rocky-sculpted look. Nudge with generous steps because
+    // small changes here are barely visible; big jumps are the point.
+    if (random() < 0.35 * amount) P.aAngleQuantize = random() < 0.5 ? 0 : Math.floor(random(3, 13));
+    if (random() < 0.35 * amount) P.bAngleQuantize = random() < 0.5 ? 0 : Math.floor(random(3, 13));
   }
 
   if (affects('surface')) {
@@ -1355,6 +1405,9 @@ function mutateCurrent() {
     nudgeParam('focalX', 0.10, 0, 1, amount);
     nudgeParam('focalY', 0.10, 0, 1, amount);
     nudgeParam('focalSpread', 0.18, 0.05, 2.0, amount);
+    // Start distribution — flip modes occasionally, and if poisson, nudge radius.
+    maybePickMode('startDistribution', ['uniform', 'poisson'], amount * 0.4);
+    nudgeParam('poissonRadius', 0.008, 0.005, 0.08, amount);
     nudgeParam('spacingDiscipline', 0.22, 0, 1.0, amount);
     nudgeParam('maskStrength', 0.24, 0, 1.0, amount);
     nudgeParam('maskSoftness', 0.08, 0.02, 0.5, amount);
@@ -1535,6 +1588,14 @@ function fieldAngle(x, y, nz, cfg) {
         angle += diff * P.maskSteer * prox;
       }
     }
+  }
+  // G3 — non-continuous distortion: snap the final angle to π/N increments.
+  // Applied after curl blend + organ deflection + mask steering so the whole
+  // trajectory becomes a faceted polyline (Hobbs' "rocky sculpted forms").
+  // cfg.angleQuantize = 0 (default) leaves angle untouched → byte-identical.
+  if (cfg.angleQuantize && cfg.angleQuantize >= 2) {
+    const step = Math.PI / cfg.angleQuantize;
+    angle = Math.round(angle / step) * step;
   }
   return angle;
 }
@@ -1751,10 +1812,19 @@ function drawMarkPath(points, cfg, hue, alpha, weight, lighting) {
 
 // Weighted random position biased toward focal point
 function seededPosition() {
+  const usePoisson = P.startDistribution === 'poisson' && poissonPool && poissonPool.length > 0;
   let x, y, attempts = 0;
   do {
-    x = random(0, CANVAS_SIZE);
-    y = random(0, CANVAS_SIZE);
+    if (usePoisson) {
+      // Sample from the pre-built Poisson-disc pool. Rejection loop still
+      // applies focal / crowd / mask scores on top so composition params work.
+      const p = poissonPool[Math.floor(random(0, poissonPool.length)) % poissonPool.length];
+      x = p.x;
+      y = p.y;
+    } else {
+      x = random(0, CANVAS_SIZE);
+      y = random(0, CANVAS_SIZE);
+    }
     let dx = (x / CANVAS_SIZE) - P.focalX;
     let dy = (y / CANVAS_SIZE) - P.focalY;
     let dist = sqrt(dx * dx + dy * dy);
@@ -1766,6 +1836,87 @@ function seededPosition() {
     if (random() < focalScore * spacingScore * compositionScore || attempts > 48) break;
   } while (true);
   return { x, y };
+}
+
+// G4 — Bridson's Poisson-disc sampling (2007). Produces points on
+// [0, CANVAS_SIZE]² such that no two are closer than minDist. Uses p5's seeded
+// random() so the pool is deterministic per activeSeed. Called only when
+// startDistribution === 'poisson' — uniform mode never touches random() here,
+// preserving byte-identical output for the default path.
+//
+// k = candidate-point trials per active seed. Bridson uses 30; we use 20 for a
+// touch more speed at negligible visual cost.
+let poissonPool = null;
+let poissonPoolKey = '';
+
+function buildPoissonPool(minDistPx) {
+  const size = CANVAS_SIZE;
+  const r = Math.max(4, minDistPx);
+  const cell = r / Math.SQRT2;
+  const cols = Math.ceil(size / cell);
+  const rows = Math.ceil(size / cell);
+  const grid = new Int32Array(cols * rows).fill(-1);
+  const points = [];
+  const active = [];
+  const k = 20;
+
+  const x0 = random(size * 0.25, size * 0.75);
+  const y0 = random(size * 0.25, size * 0.75);
+  points.push({ x: x0, y: y0 });
+  active.push(0);
+  grid[Math.floor(y0 / cell) * cols + Math.floor(x0 / cell)] = 0;
+
+  // Hard cap so a mis-tuned tiny radius can't hang the render.
+  const HARD_CAP = 30000;
+
+  while (active.length > 0 && points.length < HARD_CAP) {
+    const activeIdx = Math.floor(random(0, active.length)) % active.length;
+    const pi = active[activeIdx];
+    const px = points[pi].x, py = points[pi].y;
+    let found = false;
+    for (let n = 0; n < k; n++) {
+      const ang = random(0, Math.PI * 2);
+      const rad = random(r, r * 2);
+      const nx = px + Math.cos(ang) * rad;
+      const ny = py + Math.sin(ang) * rad;
+      if (nx < 0 || nx >= size || ny < 0 || ny >= size) continue;
+      const gx = Math.floor(nx / cell), gy = Math.floor(ny / cell);
+      let ok = true;
+      const x0g = Math.max(0, gx - 2), x1g = Math.min(cols - 1, gx + 2);
+      const y0g = Math.max(0, gy - 2), y1g = Math.min(rows - 1, gy + 2);
+      for (let yy = y0g; yy <= y1g && ok; yy++) {
+        for (let xx = x0g; xx <= x1g; xx++) {
+          const idx = grid[yy * cols + xx];
+          if (idx === -1) continue;
+          const dx = points[idx].x - nx;
+          const dy = points[idx].y - ny;
+          if (dx * dx + dy * dy < r * r) { ok = false; break; }
+        }
+      }
+      if (ok) {
+        const newIdx = points.length;
+        points.push({ x: nx, y: ny });
+        active.push(newIdx);
+        grid[gy * cols + gx] = newIdx;
+        found = true;
+        break;
+      }
+    }
+    if (!found) active.splice(activeIdx, 1);
+  }
+  return points;
+}
+
+// Cache-aware pool getter. Rebuilds when seed or radius changes; skips work
+// entirely when startDistribution is 'uniform'. Called from setup() (headless
+// entry point) and startRender() (interactive re-render).
+function ensurePoissonPool() {
+  if (P.startDistribution !== 'poisson') { poissonPool = null; poissonPoolKey = ''; return; }
+  const key = activeSeed + ':' + P.poissonRadius;
+  if (poissonPoolKey === key && poissonPool) return;
+  const minDistPx = Math.max(4, P.poissonRadius * CANVAS_SIZE);
+  poissonPool = buildPoissonPool(minDistPx);
+  poissonPoolKey = key;
 }
 
 // depthZ: 0.0=far/background, 1.0=near/foreground.
@@ -1934,6 +2085,7 @@ function draw() {
     noiseScale: P.aNoiseScale, noiseOffset: P.aNoiseOffset,
     angleBias: P.aAngleBias, turbulence: P.aTurbulence,
     noiseFamily: P.aNoiseFamily || 'smooth',
+    angleQuantize: P.aAngleQuantize || 0,
     alpha: P.aAlpha, weight: P.aWeight,
     hue: P.aHue, saturation: P.aSaturation
   };
@@ -1942,6 +2094,7 @@ function draw() {
     noiseScale: P.bNoiseScale, noiseOffset: P.bNoiseOffset,
     angleBias: P.bAngleBias, turbulence: P.bTurbulence,
     noiseFamily: P.bNoiseFamily || 'smooth',
+    angleQuantize: P.bAngleQuantize || 0,
     alpha: P.bAlpha, weight: P.bWeight,
     hue: P.bHue, saturation: P.bSaturation
   };
@@ -2004,6 +2157,12 @@ function startRender(newSeed) {
   randomSeed(activeSeed);
   noiseSeed(activeSeed);
   noiseDetail(P.fbmOctaves, P.fbmFalloff);
+  // Poisson pool must be built AFTER the seed reset (so it's deterministic per seed)
+  // and BEFORE any other random() consumer (so its consumption doesn't interfere
+  // with anything downstream). We accept that flipping startDistribution to
+  // 'poisson' changes downstream random() sequence — that's the point of the
+  // feature. In 'uniform' mode this call is a no-op → byte-identical.
+  ensurePoissonPool();
   pg.background(0, 0, 0);
   background(0, 0, 0);
   drawnA = 0;

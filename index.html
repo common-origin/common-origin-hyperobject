@@ -174,6 +174,13 @@ const P = {
   //                (Hobbs Ectogenesis-style fluid wrap-around).
   //            Requires an SDF mask; has no effect on legacy modes.
   maskSteer:     0.0,
+  // maskDeflect: 0 = off (default, byte-identical). 1 = full deflection.
+  //            Only fires when the flow velocity points INTO the obstacle (v · n_out < 0).
+  //            Rotates just those incoming trajectories toward the tangent so particles
+  //            slide around obstacles instead of penetrating. Composes with maskSteer:
+  //            steer aligns the whole boundary band; deflect selectively deflects
+  //            head-on approaches. Weight = maskDeflect × prox × (−v·n_out).
+  maskDeflect:   0.0,
 
   // ── Render ──
   detailMult:    1.5,    // Multiplies particle count × step length together; 1=base, 2=rich, 3=archival
@@ -558,6 +565,48 @@ const RECIPES = {
       markMode: 'filament', markScale: 0.75, markDropout: 0.10,
       materialMode: 'wet', shadingStrength: 0.28, edgeGlint: 0.42,
       detailMult: 1.4
+    }
+  },
+
+  // ── Mask deflect showcase (G6) ──
+  // Deflection makes obstacles behave like stones in a stream: the flow wraps
+  // around them instead of terminating at their boundary. Pair with a soft
+  // maskSoftness so the deflection band is generous and readable.
+  'River Around Stone': {
+    preset: 'Thermal',
+    values: {
+      maskMode: 'none',
+      maskSDF: { shape: 'circle', r: 0.18 },
+      maskSDFPreset: '— (River Around Stone) —',
+      maskStrength: 0.60, maskSoftness: 0.28, maskScale: 1.0,
+      maskInvert: false, maskSteer: 0.20, maskDeflect: 0.95,
+      curlBlend: 0.55, curlEps: 2.4,
+      aTurbulence: 2.2, bTurbulence: 2.6,
+      markMode: 'filament', markScale: 0.85,
+      materialMode: 'wet', shadingStrength: 0.45, edgeGlint: 0.35,
+      focalSpread: 1.8,
+      detailMult: 1.8
+    }
+  },
+  'Wrapped Cliff': {
+    preset: 'Geological',
+    values: {
+      maskMode: 'none',
+      maskSDF: {
+        op: 'smoothUnion', k: 0.06,
+        a: { op: 'translate', tx: -0.14, ty: -0.10, node: { shape: 'roundedBox', w: 0.14, h: 0.18, r: 0.05 } },
+        b: { op: 'smoothUnion', k: 0.06,
+          a: { op: 'translate', tx:  0.16, ty:  0.05, node: { shape: 'circle', r: 0.14 } },
+          b: { op: 'translate', tx: -0.02, ty:  0.18, node: { shape: 'circle', r: 0.10 } } }
+      },
+      maskSDFPreset: '— (Wrapped Cliff) —',
+      maskStrength: 0.65, maskSoftness: 0.22, maskScale: 1.0,
+      maskInvert: false, maskSteer: 0.35, maskDeflect: 0.85,
+      aNoiseFamily: 'ridged', bNoiseFamily: 'smooth',
+      ridgeDetail: 0.55,
+      markMode: 'scratch', markScale: 1.0, markJitter: 0.28,
+      materialMode: 'mineral', shadingStrength: 0.60, depthContrast: 0.50, edgeGlint: 0.30,
+      detailMult: 2.0
     }
   }
 };
@@ -1064,6 +1113,7 @@ const TOOLTIPS = {
   maskInvert: 'Flip allowed and rejected regions.',
   maskSDFPreset: 'Pick a named SDF composition. Overrides the legacy Mask mode. — none — falls back to legacy.',
   maskSteer: 'How strongly particles follow the SDF boundary instead of dying at it. 0 = die (default); 1 = wrap around (Hobbs Ectogenesis). Requires an SDF preset.',
+  maskDeflect: 'Physically-motivated wrap-around: only fires when the flow points INTO the obstacle. 0 = off (byte-identical). 0.5 = soft push, 1 = firm deflection. Compose with maskSteer or use alone.',
 
   // Render
   detailMult: 'Multiplies particle count × step length together. 1 = base, 2 = rich, 3 = archival (slow).',
@@ -1278,6 +1328,7 @@ function buildGUI() {
     clearRenderSurface();
   });
   fSDF.add(P, 'maskSteer', 0, 1, 0.05).name('Mask steer');
+  fSDF.add(P, 'maskDeflect', 0, 1, 0.05).name('Mask deflect');
   fSDF.add({
     log: () => console.log('maskSDF =', JSON.stringify(P.maskSDF, null, 2))
   }, 'log').name('▢  Log SDF as JSON');
@@ -1423,6 +1474,7 @@ function mutateCurrent() {
       P.maskSDFPreset = _pick;
     }
     nudgeParam('maskSteer', 0.22, 0, 1, amount);
+    nudgeParam('maskDeflect', 0.24, 0, 1, amount);
   }
 
   if (affects('color')) {
@@ -1559,8 +1611,8 @@ function fieldAngle(x, y, nz, cfg) {
   }
   // Mask steering: near an SDF boundary, blend the flow angle toward the mask
   // tangent. Weight = maskSteer × proximity(1 at boundary, 0 outside softness band).
-  // Falls through cleanly when no SDF is set or maskSteer is 0.
-  if (P.maskSDF && P.maskSteer > 0 && P.maskStrength > 0) {
+  // Falls through cleanly when no SDF is set or both maskSteer and maskDeflect are 0.
+  if (P.maskSDF && (P.maskSteer > 0 || P.maskDeflect > 0) && P.maskStrength > 0) {
     const spx = (x / CANVAS_SIZE - 0.5);
     const spy = (y / CANVAS_SIZE - 0.5);
     const sc = cos(P.maskRotation), ss = sin(P.maskRotation);
@@ -1585,7 +1637,22 @@ function fieldAngle(x, y, nz, cfg) {
         let diff = tangentAngle - angle;
         if (diff >  Math.PI) diff -= 2 * Math.PI;
         if (diff < -Math.PI) diff += 2 * Math.PI;
-        angle += diff * P.maskSteer * prox;
+        if (P.maskSteer > 0) angle += diff * P.maskSteer * prox;
+        // G6 — deflection: physically-motivated "can't step into the obstacle".
+        // The outward-from-obstacle normal is +grad by default. maskInvert=true
+        // means the obstacle is the exterior, so outward-from-obstacle flips.
+        // We only fire when the incoming velocity has a component INTO the
+        // obstacle (v · n_out < 0). Deflection amount scales with prox (soft
+        // band envelope) and with -vn (how head-on the approach is), so
+        // glancing hits get a gentle nudge and head-on hits get a full push
+        // toward tangent. Byte-identical when maskDeflect = 0.
+        if (P.maskDeflect > 0) {
+          const outSign = P.maskInvert ? -1 : 1;
+          const vn = cx0 * (nx * outSign) + cy0 * (ny * outSign);
+          if (vn < 0) {
+            angle += diff * P.maskDeflect * prox * (-vn);
+          }
+        }
       }
     }
   }

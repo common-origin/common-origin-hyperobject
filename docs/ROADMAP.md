@@ -122,7 +122,7 @@ single-file, seed-reproducible, batch-renderable paradigm.
 | 1 | **SDF mask library + composition** (G1) | Confirmed as the next build. See §6. |
 | 2 | Noise families (G2) | Small, orthogonal, adds real variety. |
 | 3 | Non-continuous distortion + Poisson starts (G3, G4) | Both address Hobbs' direct critiques. |
-| 4 | SDF obstacles that deflect the field (G6) | Depends on §1 landing first. |
+| 4 | SDF obstacles that deflect the field (G6) | Depends on §1 landing first. **(shipped)** |
 | 5 | 3D Path A — noise-displaced surface | First 3D experiment; parallel `index-3d.html`. |
 | 6 | 3D Path B or Path C | Follow-up once Path A validates the shift. |
 | 7 | Differential growth | Sibling paradigm; own file / own branch. |
@@ -211,7 +211,7 @@ topic branches so `main` remains renderable and reproducible at all times.
 | `feat/sdf-masks` | §6 — SDF library, operators, composition tree, GUI, back-compat. **(shipped)** |
 | `feat/noise-families` | G2 — per-field turbulence / ridged / multifractal modes. **(shipped)** |
 | `feat/hobbs-touches` | G3 + G4 — angle quantize + Poisson-disc starts. **(shipped)** |
-| `feat/mask-steer` | G6 — SDF gradient + tangent-follow (depends on `feat/sdf-masks`). |
+| `feat/mask-steer` | G6 — SDF gradient + tangent-follow (depends on `feat/sdf-masks`). **(shipped as maskDeflect on `feat/mask-deflect`)** |
 | `feat/ribbon-bands` | G7 — neighbour-interpolated filled bands. |
 | `spike/3d-displaced-surface` | Path A — new `index-3d.html`, WEBGL sphere/torus displaced by 3D fBm. |
 | `spike/3d-surface-flow` | Path B — tangent-projected flow on a mesh. |

@@ -58,6 +58,7 @@ const P = {
   aNoiseOffset:  0.0,    // Noise seed (shift for different shapes)
   aAngleBias:    0.35,   // Base direction (radians; 0=right, PI/2=down)
   aTurbulence:   2.8,    // Noise multiplier — higher = more curl
+  aNoiseFamily:  'smooth', // smooth (Perlin), turbulent (|n−0.5|), ridged (1−|·|²), multifractal (product of octaves)
   aAlpha:        12,     // Stroke opacity (0–255); low = ghostly build-up
   aWeight:       0.6,    // Stroke thickness
   aHue:          0,      // Base hue (0–360; only visible when saturation > 0)
@@ -71,6 +72,7 @@ const P = {
   bNoiseOffset:  47.3,
   bAngleBias:   -0.55,   // Opposing lean creates tension with A
   bTurbulence:   3.4,
+  bNoiseFamily:  'smooth', // Independent noise character for the response field — pair contrasting families for maximum tension
   bAlpha:        9,
   bWeight:       0.55,
   bHue:          200,
@@ -493,6 +495,35 @@ const RECIPES = {
       markMode: 'ribbon', materialMode: 'wet',
       detailMult: 1.75
     }
+  },
+
+  // ── Noise family showcase recipes ──
+  // Pair a contrasting family across A and B so the tension between call and
+  // response is legible in the finished piece.
+  'Turbulent Cliffs': {
+    preset: 'Geological',
+    values: {
+      aNoiseFamily: 'turbulent', bNoiseFamily: 'smooth',
+      aTurbulence: 2.4, bTurbulence: 3.0,
+      ridgeDetail: 0.65, ridgeScale: 5.5,
+      warpStrength: 0.30,
+      markMode: 'scratch', markScale: 0.9, markJitter: 0.32, markDropout: 0.18,
+      materialMode: 'mineral', shadingStrength: 0.70, depthContrast: 0.55, edgeGlint: 0.32, shadowWash: 0.30,
+      detailMult: 2.0
+    }
+  },
+  'Ridged Membrane': {
+    preset: 'Mycelium',
+    values: {
+      aNoiseFamily: 'ridged', bNoiseFamily: 'ridged',
+      aTurbulence: 1.4, bTurbulence: 1.6,
+      ridgeDetail: 0.85, ridgeThreshold: 0.24,
+      curlBlend: 0.65, curlEps: 1.5,
+      growth: 0.55, branchChance: 0.016,
+      markMode: 'filament', markScale: 0.85,
+      materialMode: 'matte', shadingStrength: 0.36,
+      detailMult: 2.25
+    }
   }
 };
 
@@ -901,6 +932,7 @@ const TOOLTIPS = {
   aNoiseOffset: 'Shifts field A into a different region of the noise volume without changing the seed.',
   aAngleBias: 'Base flow direction for field A (radians). 0 = rightward, PI/2 = downward.',
   aTurbulence: 'How strongly noise deviates field A from its angle bias. Higher = more curl.',
+  aNoiseFamily: 'Noise character for field A: smooth (Perlin, default), turbulent (folded cusps), ridged (sharp veins), multifractal (non-uniform detail).',
   aAlpha: 'Stroke opacity for field A. Low (5) = ghostly build-up; high (30) = solid marks.',
   aWeight: 'Stroke thickness for field A.',
   aHue: 'Base colour for field A (0–360). Only visible when saturation > 0.',
@@ -912,6 +944,7 @@ const TOOLTIPS = {
   bNoiseOffset: 'Shifts field B into a different region of the noise volume.',
   bAngleBias: 'Base flow direction for field B. Set opposite to A for tension.',
   bTurbulence: 'How strongly noise deviates field B from its angle bias.',
+  bNoiseFamily: 'Noise character for field B. Pair a contrasting family with field A for tension — e.g. smooth call, ridged response.',
   bAlpha: 'Stroke opacity for field B.',
   bWeight: 'Stroke thickness for field B.',
   bHue: 'Base colour for field B.',
@@ -1106,6 +1139,7 @@ function buildGUI() {
   fA.add(P, 'aNoiseOffset',    0,    200,   0.1  ).name('Noise offset');
   fA.add(P, 'aAngleBias',  -Math.PI, Math.PI, 0.01).name('Angle bias');
   fA.add(P, 'aTurbulence',   0.1,    8.0,  0.05  ).name('Turbulence');
+  fA.add(P, 'aNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal']).name('Noise family');
   fA.add(P, 'aAlpha',          1,     80,    1   ).name('Opacity');
   fA.add(P, 'aWeight',       0.1,    3.0,  0.05  ).name('Weight');
   fA.add(P, 'aHue',            0,    360,    1   ).name('Hue');
@@ -1119,6 +1153,7 @@ function buildGUI() {
   fB.add(P, 'bNoiseOffset',    0,    200,   0.1  ).name('Noise offset');
   fB.add(P, 'bAngleBias',  -Math.PI, Math.PI, 0.01).name('Angle bias');
   fB.add(P, 'bTurbulence',   0.1,    8.0,  0.05  ).name('Turbulence');
+  fB.add(P, 'bNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal']).name('Noise family');
   fB.add(P, 'bAlpha',          1,     80,    1   ).name('Opacity');
   fB.add(P, 'bWeight',       0.1,    3.0,  0.05  ).name('Weight');
   fB.add(P, 'bHue',            0,    360,    1   ).name('Hue');
@@ -1299,6 +1334,9 @@ function mutateCurrent() {
     nudgeParam('organStrength', 0.34, 0, 2.0, amount);
     nudgeParam('organRadius', 0.08, 0.05, 0.6, amount);
     if (random() < 0.22 * amount) P.organSeed = Math.floor(random(0, 999));
+    // Noise family is a strong stylistic swap — apply sparingly, per field.
+    maybePickMode('aNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal'], amount * 0.6);
+    maybePickMode('bNoiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal'], amount * 0.6);
   }
 
   if (affects('surface')) {
@@ -1391,6 +1429,31 @@ function warpedNoise(nx, ny, nz) {
   return noise(wnx + P.warpStrength * wx2, wny + P.warpStrength * wy2, nz);
 }
 
+// Noise family dispatcher — reshapes the raw warpedNoise value into different
+// visual characters. All families return values in [0,1] so downstream
+// (v − 0.5) × turbulence math stays balanced. Family 'smooth' is the identity
+// path and byte-identical to legacy content that never sets a family.
+//
+//   smooth       → n                      (Perlin / fBm sum, current default)
+//   turbulent    → 2·|n−0.5|              (folded; cusps where n crosses 0.5)
+//   ridged       → 1 − (2·|n−0.5|)²       (inverted-square; sharp veiny ridges)
+//   multifractal → n · n(p × 2.13)         (two-scale product; non-uniform detail)
+function familyNoise(nx, ny, nz, family) {
+  const a = warpedNoise(nx, ny, nz);
+  if (family === 'turbulent') return 2 * Math.abs(a - 0.5);
+  if (family === 'ridged') {
+    const t = 2 * Math.abs(a - 0.5);
+    return 1 - t * t;
+  }
+  if (family === 'multifractal') {
+    const b = warpedNoise(nx * 2.13 + 7.7, ny * 2.13 + 3.1, nz);
+    // 1.7 scales the product roughly back into a [0,1] range with mean ≈ 0.5;
+    // the constrain guards the tail so downstream angle math stays bounded.
+    return Math.max(0, Math.min(1, a * b * 1.7));
+  }
+  return a; // 'smooth' or unrecognised value → identity (legacy byte-identical).
+}
+
 function ridgeAmount(nx, ny, nz, noiseScale) {
   if (P.ridgeDetail <= 0) return 0;
   const eps = noiseScale * P.ridgeScale;
@@ -1405,14 +1468,15 @@ function ridgeAmount(nx, ny, nz, noiseScale) {
 function fieldAngle(x, y, nz, cfg) {
   const nx = x * cfg.noiseScale + cfg.noiseOffset;
   const ny = y * cfg.noiseScale + cfg.noiseOffset + 3.7;
-  let stdAngle = cfg.angleBias + (warpedNoise(nx, ny, nz) - 0.5) * TWO_PI * cfg.turbulence;
+  const fam = cfg.noiseFamily || 'smooth';
+  let stdAngle = cfg.angleBias + (familyNoise(nx, ny, nz, fam) - 0.5) * TWO_PI * cfg.turbulence;
   let angle = stdAngle;
   if (P.curlBlend > 0) {
     const eps = cfg.noiseScale * P.curlEps;
-    const curlX =  warpedNoise(nx, ny + eps, nz) - warpedNoise(nx, ny - eps, nz);
-    const curlY = -(warpedNoise(nx + eps, ny, nz) - warpedNoise(nx - eps, ny, nz));
+    const curlX =  familyNoise(nx, ny + eps, nz, fam) - familyNoise(nx, ny - eps, nz, fam);
+    const curlY = -(familyNoise(nx + eps, ny, nz, fam) - familyNoise(nx - eps, ny, nz, fam));
     let curlAngle = atan2(curlY, curlX) + cfg.angleBias;
-    curlAngle += (warpedNoise(nx + 0.3, ny + 0.7, nz + 0.5) - 0.5) * cfg.turbulence * 0.25;
+    curlAngle += (familyNoise(nx + 0.3, ny + 0.7, nz + 0.5, fam) - 0.5) * cfg.turbulence * 0.25;
     let diff = curlAngle - stdAngle;
     if (diff >  PI) diff -= TWO_PI;
     if (diff < -PI) diff += TWO_PI;
@@ -1813,6 +1877,7 @@ function drawAtmosphereBackground() {
     noiseOffset: P.aNoiseOffset,
     angleBias:   (P.aAngleBias + P.bAngleBias) * 0.5,
     turbulence:  (P.aTurbulence + P.bTurbulence) * 0.4,
+    noiseFamily: P.aNoiseFamily || 'smooth',
     hue:         (P.aHue + P.bHue) * 0.5,
     saturation:  P.aSaturation * 0.6,
     alpha:       max(P.aAlpha * 0.55, 3),
@@ -1834,6 +1899,7 @@ function drawAtmosphereForeground() {
     noiseOffset: P.aNoiseOffset + 13.7,
     angleBias:   P.aAngleBias,
     turbulence:  P.aTurbulence * 1.15,
+    noiseFamily: P.aNoiseFamily || 'smooth',
     hue:         P.aHue,
     saturation:  min(P.aSaturation * 1.8, 100),
     alpha:       min(P.aAlpha * 1.9, 200),
@@ -1867,6 +1933,7 @@ function draw() {
     steps: Math.floor(P.aSteps * P.detailMult), stepSize: P.aStepSize,
     noiseScale: P.aNoiseScale, noiseOffset: P.aNoiseOffset,
     angleBias: P.aAngleBias, turbulence: P.aTurbulence,
+    noiseFamily: P.aNoiseFamily || 'smooth',
     alpha: P.aAlpha, weight: P.aWeight,
     hue: P.aHue, saturation: P.aSaturation
   };
@@ -1874,6 +1941,7 @@ function draw() {
     steps: Math.floor(P.bSteps * P.detailMult), stepSize: P.bStepSize,
     noiseScale: P.bNoiseScale, noiseOffset: P.bNoiseOffset,
     angleBias: P.bAngleBias, turbulence: P.bTurbulence,
+    noiseFamily: P.bNoiseFamily || 'smooth',
     alpha: P.bAlpha, weight: P.bWeight,
     hue: P.bHue, saturation: P.bSaturation
   };

@@ -208,8 +208,8 @@ topic branches so `main` remains renderable and reproducible at all times.
 
 | Branch | Scope |
 |--------|-------|
-| `feat/sdf-masks` | §6 — SDF library, operators, composition tree, GUI, back-compat. |
-| `feat/noise-families` | G2 — turbulence / ridged / multifractal modes. |
+| `feat/sdf-masks` | §6 — SDF library, operators, composition tree, GUI, back-compat. **(shipped)** |
+| `feat/noise-families` | G2 — per-field turbulence / ridged / multifractal modes. **(shipped)** |
 | `feat/hobbs-touches` | G3 + G4 — angle quantize + Poisson-disc starts. |
 | `feat/mask-steer` | G6 — SDF gradient + tangent-follow (depends on `feat/sdf-masks`). |
 | `feat/ribbon-bands` | G7 — neighbour-interpolated filled bands. |
@@ -236,8 +236,11 @@ topic branches so `main` remains renderable and reproducible at all times.
 
 ## 8. Deferred / open questions
 
-- Do the noise families (G2) belong per-field (A vs B) or global? Probably
-  per-field, so the "call and response" can use contrasting noise characters.
+- ~~Do the noise families (G2) belong per-field (A vs B) or global?~~
+  **Resolved: per-field.** `aNoiseFamily` / `bNoiseFamily` let the call and
+  response use contrasting noise characters. Applied only inside `fieldAngle` —
+  `ridgeAmount` and `materialLighting` stay on canonical smooth noise so ridge
+  detection and lighting remain stable across family switches.
 - Poisson-disc (G4) needs a seeded RNG path — Bridson's algorithm uses
   `random()` heavily. Route through p5's seeded `random()` and it stays
   reproducible; verify.

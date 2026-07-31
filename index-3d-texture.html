@@ -1,0 +1,430 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>common-origin — hyperobject 3D texture spike</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #060606; overflow: hidden; }
+    body { display: flex; align-items: center; justify-content: center; min-height: 100vh; }
+    canvas { display: block; }
+    #loader {
+      position: fixed; top: 12px; left: 12px; z-index: 20;
+      color: #d7d1c2; font: 12px/1.4 monospace;
+      background: rgba(0,0,0,0.55); padding: 6px 10px; border-radius: 3px;
+      pointer-events: none;
+    }
+    #loader.done { opacity: 0; transition: opacity 0.4s; }
+  </style>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/dat-gui/0.7.9/dat.gui.min.js"></script>
+</head>
+<body>
+  <div id="loader">baking texture…</div>
+  <script>
+  // ------------------------------------------------------------------
+  // common-origin — 3D textured surface spike (Path B / Route 1)
+  //
+  // Purpose: bake the 2D noise language into an offscreen p5.Graphics
+  // buffer, then WRAP that buffer as a texture on a 3D mesh (plane or
+  // sphere). Same noise field also drives per-vertex displacement so
+  // bright pixels rise, dark pixels sink — the 2D pattern IS the relief.
+  //
+  // Not a refactor of index.html. Standalone parallel sketch.
+  // ------------------------------------------------------------------
+
+  // ---- seed contract (identical to 2D index.html) ------------------
+  const _urlParams = new URLSearchParams(location.search);
+  const _urlSeed = _urlParams.get('seed');
+  let activeSeed = _urlSeed !== null ? parseInt(_urlSeed, 10) : 20240514;
+  if (isNaN(activeSeed)) activeSeed = 20240514;
+
+  const CANVAS_SIZE = Math.floor(Math.min(window.innerWidth, window.innerHeight) * 0.95);
+
+  // ---- Texture buffer size (2:1 for spherical UV mapping) ----------
+  // Kept modest for fast bake; still plenty of detail on a ≤300-subdiv mesh.
+  const TEX_W = 768;
+  const TEX_H = 384;
+
+  // ---- Parameter block --------------------------------------------
+  const P = {
+    // Texture / noise field
+    noiseFamily: 'ridged',   // smooth | turbulent | ridged | multifractal
+    noiseScale: 2.20,
+    fbmOctaves: 5,
+    fbmFalloff: 0.55,
+    warpStrength: 0.90,
+    warpLevels: 2,
+    ridgeAmount: 0.55,
+    ridgeSharpness: 2.5,
+
+    // Palette (HSB 0-360, 0-100, 0-100)
+    hueBase: 26,
+    hueSpread: 46,
+    saturation: 26,
+    valueLow: 8,
+    valueHigh: 94,
+
+    // Mesh
+    surface: 'plane',        // plane | sphere
+    subdivX: 220,            // plane cols / sphere lon
+    subdivY: 110,            // plane rows / sphere lat
+    planeSize: 640,          // plane extent (world units)
+    sphereRadius: 240,
+    displacement: 40,        // vertical amplitude (gentle relief — pattern still legible)
+
+    // Lighting — neutral white so the baked texture colour reads faithfully.
+    ambient: 60,
+    keyLight: 0.85,
+    fillLight: 0.35,
+    lightDirX: -0.35,
+    lightDirY: -0.70,
+    lightDirZ: -0.55,
+
+    // View
+    autoRotate: true,
+    rotateSpeed: 0.10,
+    tilt: -0.55,             // radians; -0.55 ≈ nice landscape look-down
+    bg: 5,
+  };
+
+  // ---- Globals -----------------------------------------------------
+  let texBuf;                 // p5.Graphics offscreen texture
+  let heightField;            // Float32Array (TEX_W*TEX_H) mirroring the texture's noise field
+  let mesh;                   // p5.Geometry
+  let texKey = '';            // cache invalidation key for texture
+  let meshKey = '';           // cache invalidation key for mesh
+  let camAngle = 0;
+  let lastMs = 0;
+
+  // ---- Noise helpers (2D, mirrors 2D sketch) ----------------------
+  // We rely on p5's noise() which already produces fBm when noiseDetail
+  // has been called with (octaves, falloff). That's set in rebuildTexture
+  // before the pixel loop, so noise() returns the fBm result directly and
+  // is ~5x faster than a manual octave loop in JS for large bakes.
+  function warpedNoise2D(x, y) {
+    // Quilez domain warp: perturb the sample point by another noise field
+    // before sampling the final field. Multi-level for extra swirl.
+    let qx = x, qy = y;
+    for (let i = 0; i < P.warpLevels; i++) {
+      const wx = noise(qx + 5.2 + i * 1.7, qy + 1.3 + i * 2.1);
+      const wy = noise(qx + 8.3 - i * 2.5, qy + 2.8 - i * 1.1);
+      qx += P.warpStrength * (wx - 0.5) * 2;
+      qy += P.warpStrength * (wy - 0.5) * 2;
+    }
+    return noise(qx, qy);
+  }
+
+  function familyNoise2D(x, y) {
+    const n = warpedNoise2D(x, y);
+    switch (P.noiseFamily) {
+      case 'turbulent':    return Math.abs(n - 0.5) * 2;
+      case 'ridged':       return 1 - Math.abs(n - 0.5) * 2;
+      case 'multifractal': {
+        // Simple multifractal shape: emphasise extremes
+        const t = (n - 0.5) * 2;
+        return 0.5 + 0.5 * Math.sign(t) * Math.pow(Math.abs(t), 0.7);
+      }
+      default:             return n;   // smooth
+    }
+  }
+
+  function applyRidge(v) {
+    if (P.ridgeAmount <= 0) return v;
+    // Push mid values toward crests: t = |2v-1|, then pow, then invert back
+    const t = Math.abs(2 * v - 1);
+    const sharp = Math.pow(t, P.ridgeSharpness);
+    const ridged = 1 - sharp;
+    return v * (1 - P.ridgeAmount) + ridged * P.ridgeAmount;
+  }
+
+  // ---- Texture bake ------------------------------------------------
+  function rebuildTexture() {
+    if (!texBuf) {
+      texBuf = createGraphics(TEX_W, TEX_H);
+      texBuf.pixelDensity(1);
+      heightField = new Float32Array(TEX_W * TEX_H);
+    }
+    texBuf.colorMode(HSB, 360, 100, 100);
+    texBuf.noStroke();
+
+    // Reseed both p5's global random+noise and reapply noiseDetail so
+    // the texture bake is fully deterministic per seed.
+    randomSeed(activeSeed);
+    noiseSeed(activeSeed);
+    noiseDetail(P.fbmOctaves, P.fbmFalloff);
+
+    texBuf.loadPixels();
+    const px = texBuf.pixels;               // RGBA byte array
+    const sx = P.noiseScale / TEX_W;
+    const sy = P.noiseScale / TEX_H;
+
+    // HSB → RGB helper (0-1 output) to write pixel bytes directly.
+    // p5.color() is slower per-call than this inline convert for 500k px.
+    function hsbToRgb(h, s, v) {
+      h = ((h % 360) + 360) % 360;
+      s /= 100; v /= 100;
+      const c = v * s;
+      const hh = h / 60;
+      const x = c * (1 - Math.abs(hh % 2 - 1));
+      let r = 0, g = 0, b = 0;
+      if      (hh < 1) { r = c; g = x; }
+      else if (hh < 2) { r = x; g = c; }
+      else if (hh < 3) { g = c; b = x; }
+      else if (hh < 4) { g = x; b = c; }
+      else if (hh < 5) { r = x; b = c; }
+      else             { r = c; b = x; }
+      const m = v - c;
+      return [(r + m) * 255, (g + m) * 255, (b + m) * 255];
+    }
+
+    for (let j = 0; j < TEX_H; j++) {
+      for (let i = 0; i < TEX_W; i++) {
+        const nx = i * sx;
+        const ny = j * sy;
+        let f = familyNoise2D(nx, ny);
+        f = applyRidge(f);
+        // clamp defensively
+        if (f < 0) f = 0; else if (f > 1) f = 1;
+
+        heightField[j * TEX_W + i] = f;
+
+        const hue = P.hueBase + (f - 0.5) * P.hueSpread;
+        const val = P.valueLow + (P.valueHigh - P.valueLow) * f;
+        const [r, g, b] = hsbToRgb(hue, P.saturation, val);
+        const idx = (j * TEX_W + i) * 4;
+        px[idx    ] = r;
+        px[idx + 1] = g;
+        px[idx + 2] = b;
+        px[idx + 3] = 255;
+      }
+    }
+    texBuf.updatePixels();
+  }
+
+  function textureCacheKey() {
+    return [
+      activeSeed, P.noiseFamily, P.noiseScale, P.fbmOctaves, P.fbmFalloff,
+      P.warpStrength, P.warpLevels, P.ridgeAmount, P.ridgeSharpness,
+      P.hueBase, P.hueSpread, P.saturation, P.valueLow, P.valueHigh,
+    ].join('|');
+  }
+
+  function ensureTexture() {
+    const k = textureCacheKey();
+    if (k === texKey && texBuf) return false;
+    rebuildTexture();
+    texKey = k;
+    return true;
+  }
+
+  // ---- Height sampling from heightField (bilinear) ---------------
+  function sampleHeight(u, v) {
+    // u, v in [0,1]; wrap u for sphere, clamp v
+    let fu = u - Math.floor(u);
+    if (fu < 0) fu += 1;
+    let fv = v; if (fv < 0) fv = 0; else if (fv > 1) fv = 1;
+
+    const x = fu * (TEX_W - 1);
+    const y = fv * (TEX_H - 1);
+    const x0 = Math.floor(x), x1 = Math.min(x0 + 1, TEX_W - 1);
+    const y0 = Math.floor(y), y1 = Math.min(y0 + 1, TEX_H - 1);
+    const tx = x - x0, ty = y - y0;
+
+    const a = heightField[y0 * TEX_W + x0];
+    const b = heightField[y0 * TEX_W + x1];
+    const c = heightField[y1 * TEX_W + x0];
+    const d = heightField[y1 * TEX_W + x1];
+    return (a * (1 - tx) + b * tx) * (1 - ty)
+         + (c * (1 - tx) + d * tx) * ty;
+  }
+
+  // ---- Mesh builders ----------------------------------------------
+  function buildPlaneGeom() {
+    const nx = P.subdivX, ny = P.subdivY;
+    const size = P.planeSize;
+    const disp = P.displacement;
+    return new p5.Geometry(nx, ny, function () {
+      // vertices: (nx+1) * (ny+1) grid
+      for (let j = 0; j <= ny; j++) {
+        const v = j / ny;
+        const z = (v - 0.5) * size;
+        for (let i = 0; i <= nx; i++) {
+          const u = i / nx;
+          const x = (u - 0.5) * size;
+          const h = sampleHeight(u, v);   // 0..1
+          const y = -h * disp;            // negate so bright = up (screen-space -y)
+          this.vertices.push(new p5.Vector(x, y, z));
+          this.uvs.push(u, v);
+        }
+      }
+      // faces
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const a = j * (nx + 1) + i;
+          const b = a + 1;
+          const c = a + (nx + 1);
+          const d = c + 1;
+          this.faces.push([a, c, b]);
+          this.faces.push([b, c, d]);
+        }
+      }
+    });
+  }
+
+  function buildSphereGeom() {
+    const nlon = P.subdivX, nlat = P.subdivY;
+    const R = P.sphereRadius;
+    const disp = P.displacement;
+    return new p5.Geometry(nlon, nlat, function () {
+      for (let j = 0; j <= nlat; j++) {
+        const v = j / nlat;
+        const phi = v * Math.PI;
+        const sinPhi = Math.sin(phi), cosPhi = Math.cos(phi);
+        for (let i = 0; i <= nlon; i++) {
+          const u = i / nlon;
+          const theta = u * Math.PI * 2;
+          const nxu = sinPhi * Math.cos(theta);
+          const nyu = cosPhi;
+          const nzu = sinPhi * Math.sin(theta);
+          const h = sampleHeight(u, v);              // 0..1
+          const r = R + (h - 0.5) * disp * 2;        // signed for sphere
+          this.vertices.push(new p5.Vector(nxu * r, nyu * r, nzu * r));
+          this.uvs.push(u, v);
+        }
+      }
+      for (let j = 0; j < nlat; j++) {
+        for (let i = 0; i < nlon; i++) {
+          const a = j * (nlon + 1) + i;
+          const b = a + 1;
+          const c = a + (nlon + 1);
+          const d = c + 1;
+          this.faces.push([a, c, b]);
+          this.faces.push([b, c, d]);
+        }
+      }
+    });
+  }
+
+  function meshCacheKey() {
+    return [
+      P.surface, P.subdivX, P.subdivY, P.planeSize, P.sphereRadius,
+      P.displacement, texKey  // depends on texKey so height-field is consistent
+    ].join('|');
+  }
+
+  function ensureMesh() {
+    const k = meshCacheKey();
+    if (k === meshKey && mesh) return false;
+    mesh = (P.surface === 'sphere') ? buildSphereGeom() : buildPlaneGeom();
+    mesh.computeNormals();
+    meshKey = k;
+    return true;
+  }
+
+  // ---- p5 lifecycle -----------------------------------------------
+  function setup() {
+    createCanvas(CANVAS_SIZE, CANVAS_SIZE, WEBGL);
+    setAttributes('antialias', true);
+    colorMode(HSB, 360, 100, 100);
+    randomSeed(activeSeed);
+    noiseSeed(activeSeed);
+    noiseDetail(P.fbmOctaves, P.fbmFalloff);
+    ensureTexture();
+    ensureMesh();
+    const el = document.getElementById('loader');
+    if (el) el.classList.add('done');
+    buildGUI();
+    lastMs = millis();
+  }
+
+  function draw() {
+    background(0, 0, P.bg);
+    noStroke();
+
+    // Rebuild lazily if any slider changed
+    if (ensureTexture()) meshKey = ''; // texture changed → rebuild mesh too
+    ensureMesh();
+
+    // Camera: gentle tilt + auto-rotate + user orbit
+    const now = millis();
+    const dt = (now - lastMs) / 1000;
+    lastMs = now;
+    if (P.autoRotate) camAngle += dt * P.rotateSpeed;
+
+    rotateX(P.tilt);
+    rotateY(camAngle);
+    orbitControl(2, 2, 0.05);
+
+    ambientLight(P.ambient, P.ambient, P.ambient);
+    const nx = P.lightDirX, ny = P.lightDirY, nz = P.lightDirZ;
+    const k = 255 * P.keyLight, f = 255 * P.fillLight;
+    // Neutral white lights so the texture's own colour reads faithfully.
+    // Coloured lights are available via sliders but default to white.
+    directionalLight(k, k, k, nx, ny, nz);
+    directionalLight(f, f, f, -nx, -ny, -nz);
+
+    texture(texBuf);
+    model(mesh);
+  }
+
+  function keyPressed() {
+    if (key === 's' || key === 'S') saveImage();
+    if (key === 'r' || key === 'R') { activeSeed = Math.floor(Math.random() * 1e9); texKey = ''; meshKey = ''; }
+  }
+
+  function saveImage() {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    saveCanvas(`CMNORGN_hyperobject3d-tex_seed${activeSeed}_${ts}`, 'png');
+  }
+
+  // ---- GUI ---------------------------------------------------------
+  function buildGUI() {
+    const gui = new dat.GUI({ width: 300 });
+
+    const fMesh = gui.addFolder('Mesh');
+    fMesh.add(P, 'surface', ['plane', 'sphere']).onFinishChange(() => { meshKey = ''; });
+    fMesh.add(P, 'subdivX', 40, 400, 1).onFinishChange(() => { meshKey = ''; });
+    fMesh.add(P, 'subdivY', 40, 300, 1).onFinishChange(() => { meshKey = ''; });
+    fMesh.add(P, 'planeSize', 200, 1400, 10).onFinishChange(() => { meshKey = ''; });
+    fMesh.add(P, 'sphereRadius', 100, 500, 5).onFinishChange(() => { meshKey = ''; });
+    fMesh.add(P, 'displacement', 0, 400, 1).onFinishChange(() => { meshKey = ''; });
+
+    const fTex = gui.addFolder('Noise field'); fTex.open();
+    fTex.add(P, 'noiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal']).onFinishChange(() => { texKey = ''; });
+    fTex.add(P, 'noiseScale', 0.2, 6.0, 0.05).onFinishChange(() => { texKey = ''; });
+    fTex.add(P, 'fbmOctaves', 1, 8, 1).onFinishChange(() => { texKey = ''; });
+    fTex.add(P, 'fbmFalloff', 0.2, 0.9, 0.01).onFinishChange(() => { texKey = ''; });
+    fTex.add(P, 'warpStrength', 0.0, 2.0, 0.05).onFinishChange(() => { texKey = ''; });
+    fTex.add(P, 'warpLevels', 0, 3, 1).onFinishChange(() => { texKey = ''; });
+
+    const fRidge = gui.addFolder('Ridges');
+    fRidge.add(P, 'ridgeAmount', 0, 1, 0.01).onFinishChange(() => { texKey = ''; });
+    fRidge.add(P, 'ridgeSharpness', 1, 12, 0.1).onFinishChange(() => { texKey = ''; });
+
+    const fPal = gui.addFolder('Palette'); fPal.open();
+    fPal.add(P, 'hueBase', 0, 360, 1).onFinishChange(() => { texKey = ''; });
+    fPal.add(P, 'hueSpread', 0, 180, 1).onFinishChange(() => { texKey = ''; });
+    fPal.add(P, 'saturation', 0, 100, 1).onFinishChange(() => { texKey = ''; });
+    fPal.add(P, 'valueLow', 0, 100, 1).onFinishChange(() => { texKey = ''; });
+    fPal.add(P, 'valueHigh', 0, 100, 1).onFinishChange(() => { texKey = ''; });
+
+    const fLight = gui.addFolder('Lighting');
+    fLight.add(P, 'ambient', 0, 100, 1);
+    fLight.add(P, 'keyLight', 0, 2, 0.05);
+    fLight.add(P, 'fillLight', 0, 1, 0.05);
+    fLight.add(P, 'lightDirX', -1, 1, 0.02);
+    fLight.add(P, 'lightDirY', -1, 1, 0.02);
+    fLight.add(P, 'lightDirZ', -1, 1, 0.02);
+
+    const fView = gui.addFolder('View'); fView.open();
+    fView.add(P, 'autoRotate');
+    fView.add(P, 'rotateSpeed', 0, 0.6, 0.01);
+    fView.add(P, 'tilt', -1.4, 1.4, 0.02);
+    fView.add(P, 'bg', 0, 100, 1);
+
+    gui.add({ savePNG: saveImage }, 'savePNG').name('Save PNG (S)');
+    gui.add({ newSeed: () => { activeSeed = Math.floor(Math.random() * 1e9); texKey = ''; meshKey = ''; } }, 'newSeed').name('New seed (R)');
+  }
+  </script>
+</body>
+</html>

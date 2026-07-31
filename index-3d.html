@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hyperobject 3D — Common Origin</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #050505; display: flex; justify-content: center; align-items: center; min-height: 100vh; overflow: hidden; }
+    canvas { display: block; }
+    .dg.ac { z-index: 100 !important; }
+    .dg li.cr[title] .property-name { cursor: help; }
+    #hud {
+      position: fixed; left: 12px; bottom: 10px;
+      font: 11px/1.4 -apple-system, "SF Mono", monospace;
+      color: #666; letter-spacing: 0.03em;
+      pointer-events: none;
+    }
+    #hud b { color: #999; font-weight: normal; }
+  </style>
+</head>
+<body>
+<div id="hud">
+  <b>drag</b> orbit &nbsp;·&nbsp; <b>scroll</b> zoom &nbsp;·&nbsp; <b>S</b> save &nbsp;·&nbsp; <b>R</b> regenerate
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dat-gui/0.7.9/dat.gui.min.js"></script>
+<script>
+// ============================================================
+//  HYPEROBJECT 3D — Path A: noise-displaced surface
+//  A spike/experiment. Parallel to index.html; NOT a refactor.
+//
+//  Takes a UV sphere, subdivides it, and displaces each vertex
+//  along its surface normal by 3D fBm noise sampled at its rest
+//  position. Domain-warped (Quilez) + optional noise-family
+//  transforms ported from the 2D sketch.
+//
+//  Interactive: open index-3d.html
+//    Orbit with mouse; S = save PNG, R = regenerate
+//
+//  Seeded: index-3d.html?seed=N
+// ============================================================
+
+const _urlParams = new URLSearchParams(location.search);
+const _urlSeed = _urlParams.get('seed');
+let activeSeed = _urlSeed !== null ? parseInt(_urlSeed, 10) : Math.floor(Math.random() * 99999);
+
+const CANVAS_SIZE = Math.min(window.innerWidth, window.innerHeight) * 0.95;
+
+// ── Parameters ───────────────────────────────────────────────
+// Kept small and expressive — this is a spike, not a full sketch.
+// Everything here is the 3D analogue of a 2D concept from index.html.
+const P = {
+  // Mesh
+  subdivLon:     128,    // Longitude segments (around equator)
+  subdivLat:      64,    // Latitude segments (pole to pole)
+  radius:        260,    // Sphere rest radius
+
+  // 3D noise field
+  noiseScale:    1.20,   // Frequency of base fBm (higher = smaller features)
+  displacement:  110,    // Peak displacement magnitude in pixels
+  fbmOctaves:      5,    // p5 noiseDetail octaves
+  fbmFalloff:    0.55,   // p5 noiseDetail falloff per octave
+  warpStrength:  0.90,   // Quilez domain-warp offset amount
+  warpLevels:      2,    // 1 or 2 warp passes
+  noiseFamily:  'ridged', // smooth | turbulent | ridged | multifractal
+
+  // Ridge detection (accentuates crests)
+  ridgeAmount:   0.65,   // 0 = no ridge boost, 1 = strong
+  ridgeSharpness: 6.0,   // Higher = crisper crests
+
+  // Colour (HSB)
+  hueBase:       28,     // Base hue
+  hueSpread:     40,     // How much the field shifts hue
+  saturation:    18,     // 0 = greyscale
+  valueLow:      12,     // Brightness in valleys
+  valueHigh:     92,     // Brightness on crests
+
+  // Lighting
+  lightDirX:    -0.4,
+  lightDirY:    -0.7,
+  lightDirZ:    -0.5,
+  ambient:       28,     // Ambient light level 0–100
+  rim:           0.35,   // Rim-light strength
+
+  // View
+  autoRotate:    true,
+  rotateSpeed:   0.08,   // Radians per second
+  bg:            4       // Background lightness 0–100
+};
+
+// ── Domain-warped 3D noise (Quilez) ─────────────────────────
+// p5 noise is 1D/2D/3D — same seeded call. Warp offsets the sample
+// point using the field itself for folded turbulent structure.
+function warpedNoise3D(nx, ny, nz) {
+  if (P.warpStrength === 0) return noise(nx, ny, nz);
+  const wx = noise(nx + 1.7, ny + 9.2, nz + 2.1);
+  const wy = noise(nx + 8.3, ny + 2.8, nz + 5.7);
+  const wz = noise(nx + 4.1, ny + 6.3, nz + 3.9);
+  const wnx = nx + P.warpStrength * wx;
+  const wny = ny + P.warpStrength * wy;
+  const wnz = nz + P.warpStrength * wz;
+  if (P.warpLevels < 2) return noise(wnx, wny, wnz);
+  const wx2 = noise(wnx + 3.1, wny + 5.7, wnz + 1.3);
+  const wy2 = noise(wnx + 6.4, wny + 1.2, wnz + 8.4);
+  const wz2 = noise(wnx + 2.6, wny + 7.1, wnz + 4.2);
+  return noise(
+    wnx + P.warpStrength * wx2,
+    wny + P.warpStrength * wy2,
+    wnz + P.warpStrength * wz2
+  );
+}
+
+// ── Noise family transforms ─────────────────────────────────
+// Same shape functions as the 2D sketch. All return values in [0,1].
+function familyNoise3D(nx, ny, nz) {
+  const a = warpedNoise3D(nx, ny, nz);
+  if (P.noiseFamily === 'turbulent') return 2 * Math.abs(a - 0.5);
+  if (P.noiseFamily === 'ridged') {
+    const t = 2 * Math.abs(a - 0.5);
+    return 1 - t * t;
+  }
+  if (P.noiseFamily === 'multifractal') {
+    const b = warpedNoise3D(nx * 2.13 + 7.7, ny * 2.13 + 3.1, nz * 2.13 + 1.9);
+    return Math.max(0, Math.min(1, a * b * 1.7));
+  }
+  return a; // smooth (identity)
+}
+
+// ── Ridge accentuation ──────────────────────────────────────
+// Boosts the tips of ridges without touching valleys.
+function applyRidge(v) {
+  if (P.ridgeAmount <= 0) return v;
+  // Squash near 0.5 (the mid-range of the field) into a sharp crest curve
+  const t = 1 - Math.abs(v - 0.5) * 2; // 1 at 0.5, 0 at 0 or 1
+  const crest = Math.pow(t, P.ridgeSharpness);
+  return v * (1 - P.ridgeAmount) + (v + crest * 0.4) * P.ridgeAmount;
+}
+
+// ── Sphere mesh builder ─────────────────────────────────────
+// Builds a p5.Geometry manually. Each vertex is a point on a sphere
+// displaced along its normal by the noise field sampled at its rest
+// position. UV parameterisation kept so p5 can compute the auto-normals
+// after displacement (using neighbour-based approximation).
+let sphereGeom = null;
+let geomKey = ''; // cache invalidation key
+
+function buildSphere() {
+  const lon = Math.max(6, P.subdivLon | 0);
+  const lat = Math.max(4, P.subdivLat | 0);
+  const R = P.radius;
+
+  // p5.Geometry constructor signature: new p5.Geometry(detailX, detailY, callback)
+  // callback receives 'this' as the geometry and populates vertices/faces via
+  // an internal 2D grid, then p5 handles UV mapping and neighbour normals for us.
+  sphereGeom = new p5.Geometry(lon, lat, function () {
+    // detailX = lon segments, detailY = lat segments.
+    // Vertex grid is (lon+1) x (lat+1) traversed by (i in 0..lon, j in 0..lat).
+    for (let j = 0; j <= lat; j++) {
+      const v = j / lat;                // 0 (top pole) → 1 (bottom pole)
+      const phi = Math.PI * v;          // 0 → PI
+      const sinPhi = Math.sin(phi), cosPhi = Math.cos(phi);
+      for (let i = 0; i <= lon; i++) {
+        const u = i / lon;              // 0 → 1 around
+        const theta = 2 * Math.PI * u;
+        const sinTheta = Math.sin(theta), cosTheta = Math.cos(theta);
+
+        // Unit surface normal (also the direction of displacement)
+        const nx = sinPhi * cosTheta;
+        const ny = cosPhi;
+        const nz = sinPhi * sinTheta;
+
+        // Sample noise field at the rest position (scaled).
+        // Sampling at the unit-sphere position keeps the field seamless
+        // across the seams of the UV parameterisation — no visible poles or
+        // longitude cracks — because the noise is continuous in 3D.
+        const s = P.noiseScale;
+        let field = familyNoise3D(nx * s + 3.1, ny * s + 6.2, nz * s + 9.3);
+        field = applyRidge(field);
+
+        // Displace outward. field ∈ [0,1] → map to [-0.5, 0.5] × displacement
+        // so peaks and valleys balance around the rest sphere.
+        const d = (field - 0.5) * P.displacement * 2;
+        const r = R + d;
+
+        this.vertices.push(new p5.Vector(nx * r, ny * r, nz * r));
+        this.uvs.push(u, v);
+      }
+    }
+    // Faces: two triangles per grid cell
+    const cols = lon + 1;
+    for (let j = 0; j < lat; j++) {
+      for (let i = 0; i < lon; i++) {
+        const a = j * cols + i;
+        const b = j * cols + (i + 1);
+        const c = (j + 1) * cols + i;
+        const d = (j + 1) * cols + (i + 1);
+        this.faces.push([a, b, c]);
+        this.faces.push([b, d, c]);
+      }
+    }
+  });
+  // Compute per-vertex normals from face averages so lighting is smooth
+  sphereGeom.computeNormals();
+}
+
+// Rebuild the mesh when a mesh-affecting param changes. Cheap heuristic:
+// key includes every param that participates in the vertex position.
+function ensureSphere() {
+  const key = [
+    P.subdivLon, P.subdivLat, P.radius,
+    P.noiseScale, P.displacement, P.fbmOctaves, P.fbmFalloff,
+    P.warpStrength, P.warpLevels, P.noiseFamily,
+    P.ridgeAmount, P.ridgeSharpness,
+    activeSeed
+  ].join('|');
+  if (key === geomKey && sphereGeom) return;
+  noiseSeed(activeSeed);
+  noiseDetail(P.fbmOctaves, P.fbmFalloff);
+  buildSphere();
+  geomKey = key;
+}
+
+// ── Colour: derive per-pixel via a fragment-like shader on the CPU is
+// impractical; instead we pre-compute a per-vertex colour based on the
+// vertex's noise field value and let p5 interpolate across triangles.
+// Not physically accurate — this is a spike; if the look holds up, port
+// to loadShader later. For now: modulate ambient material colour via
+// two overlapping directional lights sampled against the vertex normal.
+// ────────────────────────────────────────────────────────────
+
+let camAngle = 0;   // auto-rotate accumulator
+let lastFrameMs = 0;
+
+function setup() {
+  createCanvas(CANVAS_SIZE, CANVAS_SIZE, WEBGL);
+  colorMode(HSB, 360, 100, 100, 100);
+  randomSeed(activeSeed);
+  noiseSeed(activeSeed);
+  noiseDetail(P.fbmOctaves, P.fbmFalloff);
+  ensureSphere();
+  buildGUI();
+  lastFrameMs = millis();
+}
+
+function draw() {
+  const now = millis();
+  const dt = (now - lastFrameMs) * 0.001;
+  lastFrameMs = now;
+
+  // Auto-rotate around Y; orbitControl overrides this while dragging.
+  if (P.autoRotate) camAngle += P.rotateSpeed * dt;
+
+  background(0, 0, P.bg);
+  noStroke();
+
+  // Push the auto-rotation before orbitControl so dragging feels natural
+  // relative to the object's current pose.
+  rotateY(camAngle);
+  orbitControl(2, 2, 0.05);
+
+  // Lighting: ambient + one warm key + one cool fill for material readability.
+  ambientLight(0, 0, P.ambient);
+  directionalLight(
+    P.hueBase % 360, 40, 100,
+    P.lightDirX, P.lightDirY, P.lightDirZ
+  );
+  directionalLight(
+    (P.hueBase + 180) % 360, 20, 60,
+    -P.lightDirX, -P.lightDirY, -P.lightDirZ
+  );
+
+  // Ambient material means the mesh reflects the ambient tint uniformly;
+  // combined with the two directional lights we get shape+colour readable
+  // from any angle. Rim strength approximated by boosting specular.
+  ambientMaterial((P.hueBase + P.hueSpread * 0.4) % 360, P.saturation, P.valueHigh * 0.7);
+  specularMaterial(0, 0, P.valueHigh);
+  shininess(20 + P.rim * 60);
+
+  ensureSphere();
+  model(sphereGeom);
+}
+
+function windowResized() {
+  const size = Math.min(window.innerWidth, window.innerHeight) * 0.95;
+  resizeCanvas(size, size);
+}
+
+function keyPressed() {
+  if (key === 's' || key === 'S') saveImage();
+  if (key === 'r' || key === 'R') {
+    activeSeed = Math.floor(Math.random() * 99999);
+    geomKey = '';
+    ensureSphere();
+  }
+}
+
+function saveImage() {
+  const ts = year() + nf(month(), 2) + nf(day(), 2) + '_' + nf(hour(), 2) + nf(minute(), 2) + nf(second(), 2);
+  saveCanvas('CMNORGN_hyperobject3d_seed' + activeSeed + '_' + ts, 'png');
+}
+
+// ── GUI ─────────────────────────────────────────────────────
+function buildGUI() {
+  const gui = new dat.GUI({ width: 280 });
+
+  const fM = gui.addFolder('Mesh');
+  fM.add(P, 'subdivLon', 24, 256, 4).name('Lon segments').onFinishChange(() => { geomKey = ''; });
+  fM.add(P, 'subdivLat', 16, 128, 4).name('Lat segments').onFinishChange(() => { geomKey = ''; });
+  fM.add(P, 'radius', 100, 400, 10).name('Radius').onFinishChange(() => { geomKey = ''; });
+
+  const fN = gui.addFolder('Noise field');
+  fN.open();
+  fN.add(P, 'noiseScale', 0.2, 4.0, 0.05).name('Noise scale').onFinishChange(() => { geomKey = ''; });
+  fN.add(P, 'displacement', 0, 300, 5).name('Displacement').onFinishChange(() => { geomKey = ''; });
+  fN.add(P, 'fbmOctaves', 1, 8, 1).name('fBm octaves').onFinishChange(() => { geomKey = ''; });
+  fN.add(P, 'fbmFalloff', 0.2, 0.8, 0.05).name('fBm falloff').onFinishChange(() => { geomKey = ''; });
+  fN.add(P, 'warpStrength', 0, 3, 0.05).name('Warp strength').onFinishChange(() => { geomKey = ''; });
+  fN.add(P, 'warpLevels', 1, 2, 1).name('Warp levels').onFinishChange(() => { geomKey = ''; });
+  fN.add(P, 'noiseFamily', ['smooth', 'turbulent', 'ridged', 'multifractal']).name('Noise family').onFinishChange(() => { geomKey = ''; });
+
+  const fR = gui.addFolder('Ridges');
+  fR.add(P, 'ridgeAmount', 0, 1, 0.05).name('Ridge amount').onFinishChange(() => { geomKey = ''; });
+  fR.add(P, 'ridgeSharpness', 1, 20, 0.5).name('Ridge sharpness').onFinishChange(() => { geomKey = ''; });
+
+  const fC = gui.addFolder('Colour + light');
+  fC.open();
+  fC.add(P, 'hueBase', 0, 360, 1).name('Hue');
+  fC.add(P, 'hueSpread', 0, 180, 1).name('Hue spread');
+  fC.add(P, 'saturation', 0, 100, 1).name('Saturation');
+  fC.add(P, 'valueLow', 0, 60, 1).name('Value (valleys)');
+  fC.add(P, 'valueHigh', 40, 100, 1).name('Value (crests)');
+  fC.add(P, 'ambient', 0, 100, 1).name('Ambient');
+  fC.add(P, 'rim', 0, 1, 0.05).name('Rim');
+
+  const fV = gui.addFolder('View');
+  fV.open();
+  fV.add(P, 'autoRotate').name('Auto-rotate');
+  fV.add(P, 'rotateSpeed', 0, 0.5, 0.01).name('Rotate speed');
+  fV.add(P, 'bg', 0, 30, 1).name('Background');
+
+  gui.add({
+    save: saveImage,
+    regenerate: () => { activeSeed = Math.floor(Math.random() * 99999); geomKey = ''; }
+  }, 'save').name('↓  Save PNG');
+  gui.add({
+    regenerate: () => { activeSeed = Math.floor(Math.random() * 99999); geomKey = ''; }
+  }, 'regenerate').name('⟳  New seed');
+}
+</script>
+</body>
+</html>

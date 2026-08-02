@@ -187,10 +187,11 @@ const P = {
   //            head-on approaches. Weight = maskDeflect × prox × (−v·n_out).
   maskDeflect:   0.0,
   // maskSeed: last seed used by the mask randomiser (≡ GUI: ⋮ Mask (SDF) → Random shape/effect/both).
-  //          null on defaults; populated when a randomise button is pressed or
+  //          0 on defaults (= "no roll yet"); populated when a randomise button is pressed or
   //          `?maskSeed=N` is supplied in the URL. Serialised into manifests
   //          so any random mask roll reproduces byte-identically.
-  maskSeed:      null,
+  //          Number (not null) so dat.gui can infer a numeric input.
+  maskSeed:      0,
 
   // ── Render ──
   detailMult:    1.5,    // Multiplies particle count × step length together; 1=base, 2=rich, 3=archival

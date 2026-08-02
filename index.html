@@ -45,6 +45,11 @@ const HEADLESS   = !!(_urlParams.get('headless') || window.__HEADLESS__);
 const _urlSeed = _urlParams.get('seed');
 let activeSeed = _urlSeed !== null ? parseInt(_urlSeed, 10) : Math.floor(Math.random() * 99999);
 
+// Independent seed for mask shape/effect randomisation. `?maskSeed=N` in the
+// URL triggers a deterministic random SDF tree + effect roll on load. Null
+// (default) leaves any static maskSDF from style-config.json untouched.
+const _urlMaskSeed = _urlParams.get('maskSeed');
+
 const CANVAS_SIZE  = 3000;
 const DISPLAY_SIZE = Math.min(window.innerWidth, window.innerHeight) * 0.95;
 
@@ -181,6 +186,11 @@ const P = {
   //            steer aligns the whole boundary band; deflect selectively deflects
   //            head-on approaches. Weight = maskDeflect × prox × (−v·n_out).
   maskDeflect:   0.0,
+  // maskSeed: last seed used by the mask randomiser (≡ GUI: ⋮ Mask (SDF) → Random shape/effect/both).
+  //          null on defaults; populated when a randomise button is pressed or
+  //          `?maskSeed=N` is supplied in the URL. Serialised into manifests
+  //          so any random mask roll reproduces byte-identically.
+  maskSeed:      null,
 
   // ── Render ──
   detailMult:    1.5,    // Multiplies particle count × step length together; 1=base, 2=rich, 3=archival
@@ -1003,6 +1013,165 @@ const MASK_SDF_PRESETS = {
   }
 };
 
+// ── Mask randomiser ─────────────────────────────────────────────────────────
+// Deterministic synthesis of new SDF composition trees and random effect-knob
+// rolls, driven by a LOCAL PRNG so p5's global random() is undisturbed. That
+// preserves determinism of the Poisson pool, particle starts, and mutation
+// paths that consume the seeded stream.
+
+// Mulberry32: 32-bit PRNG. Tiny, fast, self-contained; returns float in [0,1).
+function makeMulberry32(seed) {
+  let s = (seed | 0) >>> 0;
+  return function () {
+    s = (s + 0x6D2B79F5) | 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function _rngInt(rng, lo, hi) { return Math.floor(rng() * (hi - lo + 1)) + lo; }
+function _rngFloat(rng, lo, hi) { return lo + rng() * (hi - lo); }
+function _rngPickWeighted(rng, entries) {
+  // entries: [[value, weight], ...] — weights need not sum to 1.
+  let total = 0; for (let i = 0; i < entries.length; i++) total += entries[i][1];
+  let r = rng() * total;
+  for (let i = 0; i < entries.length; i++) {
+    r -= entries[i][1];
+    if (r <= 0) return entries[i][0];
+  }
+  return entries[entries.length - 1][0];
+}
+
+// Synthesise a random primitive leaf node with size params in canvas-normalised
+// units (±0.5 spans the canvas). Weights favour common, readable shapes.
+function _randomMaskPrimitive(rng) {
+  const shape = _rngPickWeighted(rng, [
+    ['circle', 6], ['hexagon', 5], ['box', 4], ['roundedBox', 4],
+    ['ellipse', 3], ['ring', 3], ['star', 3], ['vesica', 2],
+    ['triangle', 2], ['pentagon', 2], ['cross', 2],
+    ['moon', 1], ['segment', 1]
+  ]);
+  switch (shape) {
+    case 'circle':     return { shape, r: _rngFloat(rng, 0.14, 0.36) };
+    case 'hexagon':    return { shape, r: _rngFloat(rng, 0.16, 0.38) };
+    case 'triangle':   return { shape, r: _rngFloat(rng, 0.18, 0.36) };
+    case 'pentagon':   return { shape, r: _rngFloat(rng, 0.18, 0.36) };
+    case 'box':        return { shape, w: _rngFloat(rng, 0.12, 0.32), h: _rngFloat(rng, 0.12, 0.32) };
+    case 'roundedBox': return { shape, w: _rngFloat(rng, 0.14, 0.32), h: _rngFloat(rng, 0.12, 0.30), r: _rngFloat(rng, 0.02, 0.10) };
+    case 'ellipse':    return { shape, a: _rngFloat(rng, 0.14, 0.36), b: _rngFloat(rng, 0.10, 0.28) };
+    case 'ring':       return { shape, r: _rngFloat(rng, 0.20, 0.36), w: _rngFloat(rng, 0.02, 0.09) };
+    case 'star':       return { shape, r: _rngFloat(rng, 0.20, 0.38), n: _rngInt(rng, 4, 8), m: _rngInt(rng, 2, 5) };
+    case 'vesica':     return { shape, r: _rngFloat(rng, 0.22, 0.36), d: _rngFloat(rng, 0.08, 0.18) };
+    case 'cross':      return { shape, b: [_rngFloat(rng, 0.22, 0.36), _rngFloat(rng, 0.05, 0.11)], r: _rngFloat(rng, 0, 0.02) };
+    case 'moon': {
+      const ra = _rngFloat(rng, 0.24, 0.36);
+      return { shape, ra, rb: ra - _rngFloat(rng, 0.04, 0.10), d: _rngFloat(rng, 0.10, 0.20) };
+    }
+    case 'segment': {
+      const angle = _rngFloat(rng, 0, Math.PI);
+      const len = _rngFloat(rng, 0.24, 0.40);
+      const c = Math.cos(angle), s = Math.sin(angle);
+      return { shape, a: [-len * c, -len * s], b: [len * c, len * s], r: _rngFloat(rng, 0.01, 0.03) };
+    }
+  }
+  return { shape: 'circle', r: 0.25 };
+}
+
+// Optionally wrap a node with modifier operators. Each modifier fires with an
+// independent probability tuned for visual variety without over-warping.
+function _maybeWrap(rng, node) {
+  if (rng() < 0.55) node = { op: 'rotate',    angle: _rngFloat(rng, -Math.PI, Math.PI), node };
+  if (rng() < 0.45) node = { op: 'translate', tx: _rngFloat(rng, -0.15, 0.15), ty: _rngFloat(rng, -0.15, 0.15), node };
+  if (rng() < 0.15) node = { op: 'annular',   r: _rngFloat(rng, 0.015, 0.05), node };
+  if (rng() < 0.35) node = { op: 'warp',      strength: _rngFloat(rng, 0.04, 0.18), freq: _rngFloat(rng, 1.5, 5.0), node };
+  if (rng() < 0.20) node = { op: 'round',     r: _rngFloat(rng, 0.005, 0.03), node };
+  return node;
+}
+
+// Build a random SDF composition tree. depth=0 = pure primitive; depth≥1 may
+// combine two (recursively random) subtrees with a weighted operator.
+function randomMaskSDF(rng, depth) {
+  if (depth <= 0 || rng() < 0.25) {
+    return _maybeWrap(rng, _randomMaskPrimitive(rng));
+  }
+  const op = _rngPickWeighted(rng, [
+    ['smoothUnion',     5],
+    ['union',           3],
+    ['subtract',        2],
+    ['smoothSubtract',  2],
+    ['intersect',       1],
+    ['smoothIntersect', 1]
+  ]);
+  const a = randomMaskSDF(rng, depth - 1);
+  const b = randomMaskSDF(rng, depth - 1);
+  const node = { op, a, b };
+  if (op.indexOf('smooth') === 0) node.k = _rngFloat(rng, 0.04, 0.14);
+  return _maybeWrap(rng, node);
+}
+
+// Deterministic randomisation of the mask effect knobs. Envelopes chosen to
+// avoid the "invisible" (strength≈0) and "obliterated" (strength≈1) corners.
+function randomMaskEffect(rng) {
+  const strengthRoll = rng();
+  const strength = strengthRoll < 0.15 ? _rngFloat(rng, 0.10, 0.22)
+                 : strengthRoll < 0.90 ? _rngFloat(rng, 0.28, 0.55)
+                 :                       _rngFloat(rng, 0.65, 0.85);
+  const deflectRoll = rng();
+  const deflect = deflectRoll < 0.40 ? 0
+                : deflectRoll < 0.80 ? _rngFloat(rng, 0.25, 0.65)
+                :                      _rngFloat(rng, 0.75, 1.0);
+  const steer = rng() < 0.75 ? 0 : _rngFloat(rng, 0.15, 0.55);
+  return {
+    maskStrength: strength,
+    maskSoftness: _rngFloat(rng, 0.08, 0.26),
+    maskScale:    _rngFloat(rng, 0.75, 1.30),
+    maskRotation: _rngFloat(rng, -0.8, 0.8),
+    maskInvert:   rng() < 0.12,
+    maskDeflect:  deflect,
+    maskSteer:    steer,
+  };
+}
+
+// Action wrappers wired to GUI buttons + keybinds.
+function _pickNextMaskSeed() {
+  // Math.random (not p5's seeded stream) so mask rolls don't consume the
+  // render seed sequence — activeSeed stream stays byte-identical.
+  return Math.floor(Math.random() * 0x7FFFFFFF);
+}
+function randomiseMaskShape() {
+  const seed = _pickNextMaskSeed();
+  const rng = makeMulberry32(seed);
+  P.maskSeed = seed;
+  P.maskSDF = randomMaskSDF(rng, 2);
+  P.maskSDFPreset = '➲ random #' + seed;
+  if (P.maskStrength < 0.15) P.maskStrength = 0.30;
+  refreshGUI();
+  clearRenderSurface();
+  console.log('Random mask shape (maskSeed=' + seed + '):', JSON.stringify(P.maskSDF));
+}
+function randomiseMaskEffect() {
+  const seed = _pickNextMaskSeed();
+  const rng = makeMulberry32(seed);
+  P.maskSeed = seed;
+  Object.assign(P, randomMaskEffect(rng));
+  refreshGUI();
+  clearRenderSurface();
+  console.log('Random mask effect (maskSeed=' + seed + ')');
+}
+function randomiseMaskBoth() {
+  const seed = _pickNextMaskSeed();
+  const rng = makeMulberry32(seed);
+  P.maskSeed = seed;
+  P.maskSDF = randomMaskSDF(rng, 2);
+  P.maskSDFPreset = '➲ random #' + seed;
+  Object.assign(P, randomMaskEffect(rng));
+  if (P.maskStrength < 0.15) P.maskStrength = 0.30;
+  refreshGUI();
+  clearRenderSurface();
+  console.log('Random mask both (maskSeed=' + seed + '):', JSON.stringify(P.maskSDF));
+}
+
 // ── Tooltips ──────────────────────────────────────────────────────────────────
 // Applied to every GUI controller as a native browser `title` attribute.
 // Keyed by the P property name (or action name for buttons). Hover any
@@ -1157,6 +1326,19 @@ function setup() {
   if (window.__STYLE_CONFIG__ && typeof window.__STYLE_CONFIG__ === 'object' &&
       Object.keys(window.__STYLE_CONFIG__).length > 0) {
     Object.assign(P, window.__STYLE_CONFIG__);
+  }
+
+  // `?maskSeed=N` in the URL triggers a deterministic random mask roll at load
+  // time. Applied AFTER style-config so it overrides any static maskSDF stored
+  // there. Fully reproducible: same maskSeed → same tree + effect knobs.
+  if (_urlMaskSeed !== null) {
+    const _seed = parseInt(_urlMaskSeed, 10) || 0;
+    const _rng = makeMulberry32(_seed);
+    P.maskSeed = _seed;
+    P.maskSDF = randomMaskSDF(_rng, 2);
+    P.maskSDFPreset = '➲ random #' + _seed;
+    Object.assign(P, randomMaskEffect(_rng));
+    if (P.maskStrength < 0.15) P.maskStrength = 0.30;
   }
 
   // Headless: max out render speed; GUI is suppressed below
@@ -1329,6 +1511,10 @@ function buildGUI() {
   });
   fSDF.add(P, 'maskSteer', 0, 1, 0.05).name('Mask steer');
   fSDF.add(P, 'maskDeflect', 0, 1, 0.05).name('Mask deflect');
+  fSDF.add({ rShape:  randomiseMaskShape  }, 'rShape' ).name('➲  Random shape');
+  fSDF.add({ rEffect: randomiseMaskEffect }, 'rEffect').name('➲  Random effect');
+  fSDF.add({ rBoth:   randomiseMaskBoth   }, 'rBoth'  ).name('➲  Random both  (⇧M)');
+  fSDF.add(P, 'maskSeed').name('Last mask seed').listen();
   fSDF.add({
     log: () => console.log('maskSDF =', JSON.stringify(P.maskSDF, null, 2))
   }, 'log').name('▢  Log SDF as JSON');
@@ -2209,6 +2395,9 @@ function draw() {
 function keyPressed() {
   if (key === 's' || key === 'S') saveImage();
   if (key === 'r' || key === 'R') startRender(true);
+  // Shift+M → random mask shape + effect. Lowercase 'm' does nothing so we
+  // don't collide with any future single-letter shortcut.
+  if (key === 'M') { randomiseMaskBoth(); startRender(false); }
 }
 
 function saveImage() {
